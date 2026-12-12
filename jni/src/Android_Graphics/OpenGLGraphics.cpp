@@ -16,20 +16,40 @@ bool OpenGLGraphics::Create() {
                                      EGL_WINDOW_BIT, EGL_NONE};
 
     m_EglDisplay = eglGetDisplay(EGL_DEFAULT_DISPLAY);
-    eglInitialize(m_EglDisplay, nullptr, nullptr);
+    if (m_EglDisplay == EGL_NO_DISPLAY) {
+        return false;
+    }
+    if (!eglInitialize(m_EglDisplay, nullptr, nullptr)) {
+        m_EglDisplay = EGL_NO_DISPLAY;
+        return false;
+    }
     EGLint num_configs = 0;
-    eglChooseConfig(m_EglDisplay, egl_attributes, nullptr, 0, &num_configs);
+    if (!eglChooseConfig(m_EglDisplay, egl_attributes, nullptr, 0, &num_configs) || num_configs == 0) {
+        return false;
+    }
     EGLConfig egl_config;
-    eglChooseConfig(m_EglDisplay, egl_attributes, &egl_config, 1, &num_configs);
+    if (!eglChooseConfig(m_EglDisplay, egl_attributes, &egl_config, 1, &num_configs)) {
+        return false;
+    }
     EGLint egl_format;
-    eglGetConfigAttrib(m_EglDisplay, egl_config, EGL_NATIVE_VISUAL_ID, &egl_format);
+    if (!eglGetConfigAttrib(m_EglDisplay, egl_config, EGL_NATIVE_VISUAL_ID, &egl_format)) {
+        return false;
+    }
     ANativeWindow_setBuffersGeometry(m_Window, 0, 0, egl_format);
 
     const EGLint egl_context_attributes[] = {EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE};
     m_EglContext = eglCreateContext(m_EglDisplay, egl_config, EGL_NO_CONTEXT,
                                     egl_context_attributes);
+    if (m_EglContext == EGL_NO_CONTEXT) {
+        return false;
+    }
     m_EglSurface = eglCreateWindowSurface(m_EglDisplay, egl_config, m_Window, nullptr);
-    eglMakeCurrent(m_EglDisplay, m_EglSurface, m_EglSurface, m_EglContext);
+    if (m_EglSurface == EGL_NO_SURFACE) {
+        return false;
+    }
+    if (!eglMakeCurrent(m_EglDisplay, m_EglSurface, m_EglSurface, m_EglContext)) {
+        return false;
+    }
     glClearColor(0.0, 0.0, 0.0, 0.0);
     return true;
 }
@@ -53,9 +73,19 @@ void OpenGLGraphics::PrepareShutdown() {
 }
 
 void OpenGLGraphics::Cleanup() {
-    eglMakeCurrent(m_EglDisplay, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
-    eglDestroyContext(m_EglDisplay, m_EglContext);
-    eglDestroySurface(m_EglDisplay, m_EglSurface);
+    // 修复：加入状态检查，防止在 Create 失败或未初始化时执行清理造成崩溃
+    if (m_EglDisplay == EGL_NO_DISPLAY) {
+        return;
+    }
+    if (m_EglContext != EGL_NO_CONTEXT || m_EglSurface != EGL_NO_SURFACE) {
+        eglMakeCurrent(m_EglDisplay, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+    }
+    if (m_EglContext != EGL_NO_CONTEXT) {
+        eglDestroyContext(m_EglDisplay, m_EglContext);
+    }
+    if (m_EglSurface != EGL_NO_SURFACE) {
+        eglDestroySurface(m_EglDisplay, m_EglSurface);
+    }
     eglTerminate(m_EglDisplay);
     m_EglDisplay = EGL_NO_DISPLAY;
     m_EglSurface = EGL_NO_SURFACE;
@@ -63,6 +93,10 @@ void OpenGLGraphics::Cleanup() {
 }
 
 BaseTexData *OpenGLGraphics::LoadTexture(BaseTexData *tex, void *pixel_data) {
+    if (tex == nullptr || pixel_data == nullptr) {
+        return nullptr;
+    }
+
     auto tex_data = new OpenglTextureData();
     tex_data->Width = tex->Width;
     tex_data->Height = tex->Height;
@@ -81,6 +115,9 @@ BaseTexData *OpenGLGraphics::LoadTexture(BaseTexData *tex, void *pixel_data) {
 }
 
 void OpenGLGraphics::RemoveTexture(BaseTexData *tex) {
+    if (tex == nullptr) {
+        return;
+    }
     auto tex_data = (OpenglTextureData *) tex;
     auto textureId = (GLuint) (intptr_t) tex_data->DS;
     glDeleteTextures(1, &textureId);
