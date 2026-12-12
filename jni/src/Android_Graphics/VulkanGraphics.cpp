@@ -4,40 +4,54 @@
 #include "imgui_impl_vulkan.h"
 #include <vulkan/vulkan_android.h>
 #include <android/native_window.h>
+#include <android/log.h>
 #include <unistd.h>
+
+#define LOG_TAG "VulkanGraphics"
+#define LOGI(...) __android_log_print(ANDROID_LOG_INFO,  LOG_TAG, __VA_ARGS__)
+#define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
 
 #ifndef NDEBUG
 
 static void check_vk_result(VkResult err) {
     if (err == 0)
         return;
-    fprintf(stderr, "[vulkan] Error: VkResult = %d\n", err);
+    LOGE("[vulkan] Error: VkResult = %d", err);
     if (err < 0)
         abort();
 }
 
 #else
 
+// 修复：原 release 下为纯空实现，所有 VkResult 错误被静默吞掉，完全无法诊断。
+// 现改为：
+//   - err < 0（严重错误）：log + abort，与 debug 行为一致
+//   - err > 0（SUBOPTIMAL_KHR 等非致命）：仅 log，不中断
+// 这样 release 与 debug 行为对齐，且保留了 SUBOPTIMAL 等状态的可观察性。
 static void check_vk_result(VkResult err) {
-
+    if (err == 0)
+        return;
+    LOGE("[vulkan] Error: VkResult = %d", err);
+    if (err < 0)
+        abort();
 }
 
 #endif
 
 VkPhysicalDevice VulkanGraphics::SetupVulkan_SelectPhysicalDevice() {
-    uint32_t gpu_count;
+    uint32_t gpu_count = 0;
     VkResult err = vkEnumeratePhysicalDevices(m_Instance, &gpu_count, nullptr);
     check_vk_result(err);
-    IM_ASSERT(gpu_count > 0);
+    if (gpu_count == 0) {
+        // 修复：避免 0 个 GPU 时进入后续逻辑
+        return VK_NULL_HANDLE;
+    }
 
     ImVector<VkPhysicalDevice> gpus;
     gpus.resize(gpu_count);
     err = vkEnumeratePhysicalDevices(m_Instance, &gpu_count, gpus.Data);
     check_vk_result(err);
 
-    // If a number >1 of GPUs got reported, find discrete GPU if present, or use first one available. This covers
-    // most common cases (multi-gpu/integrated+dedicated graphics). Handling more complicated setups (multiple
-    // dedicated GPUs) is out of scope of this sample.
     for (VkPhysicalDevice &device: gpus) {
         VkPhysicalDeviceProperties properties;
         vkGetPhysicalDeviceProperties(device, &properties);
@@ -45,7 +59,6 @@ VkPhysicalDevice VulkanGraphics::SetupVulkan_SelectPhysicalDevice() {
             return device;
     }
 
-    // Use first GPU (Integrated) is a Discrete one is not available.
     if (gpu_count > 0)
         return gpus[0];
     return VK_NULL_HANDLE;
@@ -53,14 +66,20 @@ VkPhysicalDevice VulkanGraphics::SetupVulkan_SelectPhysicalDevice() {
 
 bool VulkanGraphics::Create() {
     if (InitVulkan() != 1) {
-        fprintf(stderr, "Vulkan is not supported %s\n", dlerror());
+        LOGE("Vulkan is not supported %s", dlerror());
         abort();
     }
 
     wd = std::make_unique<ImGui_ImplVulkanH_Window>();
 
-    //为imgui加载vulkan函数
+    // 为 imgui 加载 vulkan 函数
+    // 修复：dlopen 结果判空。libvulkan 故意不 dlclose —— ImGui 内部持有的函数指针生命周期
+    // 与进程一致，关闭 handle 会导致函数指针失效。
     void *libvulkan = dlopen("libvulkan.so", RTLD_NOW);
+    if (libvulkan == nullptr) {
+        LOGE("dlopen libvulkan.so failed: %s", dlerror());
+        abort();
+    }
     ImGui_ImplVulkan_LoadFunctions(0, [](const char *function_name, void *handle) -> PFN_vkVoidFunction {
         return reinterpret_cast<PFN_vkVoidFunction>(dlsym(handle, function_name));
     }, libvulkan);
@@ -87,35 +106,34 @@ bool VulkanGraphics::Create() {
         create_info.enabledExtensionCount = sizeof(instance_extensions) / sizeof(instance_extensions[0]);
         create_info.ppEnabledExtensionNames = instance_extensions;
 #ifdef IMGUI_VULKAN_DEBUG_REPORT
-        // Enabling validation layers
-            const char* layers[] = { "VK_LAYER_KHRONOS_validation" };
-            create_info.enabledLayerCount = 1;
-            create_info.ppEnabledLayerNames = layers;
+        // 注意：此分支沿用原示例逻辑，其中引用了 extensions_count / extensions /
+        // g_Instance / g_Allocator / g_DebugReport 等未在此类中定义的标识符，
+        // 若要在本项目中启用该宏，需要先将这些标识符替换为对应的成员
+        // （m_Instance / m_Allocator / m_DebugReport）并扩展 instance_extensions 数组。
+        const char* layers[] = { "VK_LAYER_KHRONOS_validation" };
+        create_info.enabledLayerCount = 1;
+        create_info.ppEnabledLayerNames = layers;
 
-            // Enable debug report extension (we need additional storage, so we duplicate the user array to add our new extension to it)
-            const char** extensions_ext = (const char**)malloc(sizeof(const char*) * (extensions_count + 1));
-            memcpy(extensions_ext, extensions, extensions_count * sizeof(const char*));
-            extensions_ext[extensions_count] = "VK_EXT_debug_report";
-            create_info.enabledExtensionCount = extensions_count + 1;
-            create_info.ppEnabledExtensionNames = extensions_ext;
+        const char** extensions_ext = (const char**)malloc(sizeof(const char*) * (extensions_count + 1));
+        memcpy(extensions_ext, extensions, extensions_count * sizeof(const char*));
+        extensions_ext[extensions_count] = "VK_EXT_debug_report";
+        create_info.enabledExtensionCount = extensions_count + 1;
+        create_info.ppEnabledExtensionNames = extensions_ext;
 
-            // Create Vulkan Instance
-            err = vkCreateInstance(&create_info, g_Allocator, &g_Instance);
-            check_vk_result(err);
-            free(extensions_ext);
+        err = vkCreateInstance(&create_info, g_Allocator, &g_Instance);
+        check_vk_result(err);
+        free(extensions_ext);
 
-            // Get the function pointer (required for any extensions)
-            auto vkCreateDebugReportCallbackEXT = (PFN_vkCreateDebugReportCallbackEXT)vkGetInstanceProcAddr(g_Instance, "vkCreateDebugReportCallbackEXT");
-            IM_ASSERT(vkCreateDebugReportCallbackEXT != NULL);
+        auto vkCreateDebugReportCallbackEXT = (PFN_vkCreateDebugReportCallbackEXT)vkGetInstanceProcAddr(g_Instance, "vkCreateDebugReportCallbackEXT");
+        IM_ASSERT(vkCreateDebugReportCallbackEXT != NULL);
 
-            // Setup the debug report callback
-            VkDebugReportCallbackCreateInfoEXT debug_report_ci = {};
-            debug_report_ci.sType = VK_STRUCTURE_TYPE_DEBUG_REPORT_CALLBACK_CREATE_INFO_EXT;
-            debug_report_ci.flags = VK_DEBUG_REPORT_ERROR_BIT_EXT | VK_DEBUG_REPORT_WARNING_BIT_EXT | VK_DEBUG_REPORT_PERFORMANCE_WARNING_BIT_EXT;
-            debug_report_ci.pfnCallback = debug_report;
-            debug_report_ci.pUserData = NULL;
-            err = vkCreateDebugReportCallbackEXT(g_Instance, &debug_report_ci, g_Allocator, &g_DebugReport);
-            check_vk_result(err);
+        VkDebugReportCallbackCreateInfoEXT debug_report_ci = {};
+        debug_report_ci.sType = VK_STRUCTURE_TYPE_DEBUG_REPORT_CALLBACK_CREATE_INFO_EXT;
+        debug_report_ci.flags = VK_DEBUG_REPORT_ERROR_BIT_EXT | VK_DEBUG_REPORT_WARNING_BIT_EXT | VK_DEBUG_REPORT_PERFORMANCE_WARNING_BIT_EXT;
+        debug_report_ci.pfnCallback = debug_report;
+        debug_report_ci.pUserData = NULL;
+        err = vkCreateDebugReportCallbackEXT(g_Instance, &debug_report_ci, g_Allocator, &g_DebugReport);
+        check_vk_result(err);
 #else
         // Create Vulkan Instance without any debug feature
         err = vkCreateInstance(&create_info, m_Allocator, &m_Instance);
@@ -126,20 +144,34 @@ bool VulkanGraphics::Create() {
 
     // Select Physical Device (GPU)
     m_PhysicalDevice = SetupVulkan_SelectPhysicalDevice();
+    // 修复：PhysicalDevice 为 VK_NULL_HANDLE 时后续调用会崩溃
+    if (m_PhysicalDevice == VK_NULL_HANDLE) {
+        LOGE("No Vulkan physical device available");
+        abort();
+    }
 
     // Select graphics queue family
     {
-        uint32_t count;
+        uint32_t count = 0;
         vkGetPhysicalDeviceQueueFamilyProperties(m_PhysicalDevice, &count, nullptr);
+        if (count == 0) {
+            LOGE("No queue family found on physical device");
+            abort();
+        }
         VkQueueFamilyProperties *queues = (VkQueueFamilyProperties *) malloc(sizeof(VkQueueFamilyProperties) * count);
         vkGetPhysicalDeviceQueueFamilyProperties(m_PhysicalDevice, &count, queues);
-        for (uint32_t i = 0; i < count; i++)
+        for (uint32_t i = 0; i < count; i++) {
             if (queues[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) {
                 m_QueueFamily = i;
                 break;
             }
+        }
         free(queues);
-        IM_ASSERT(m_QueueFamily != (uint32_t) -1);
+        // 修复：release 下 IM_ASSERT 展开为空，改成显式检查
+        if (m_QueueFamily == (uint32_t) -1) {
+            LOGE("No graphics queue family found on physical device");
+            abort();
+        }
     }
 
     // Create Logical Device (with 1 queue)
@@ -148,11 +180,13 @@ bool VulkanGraphics::Create() {
         device_extensions.push_back("VK_KHR_swapchain");
 
         // Enumerate physical device extension
-        uint32_t properties_count;
+        uint32_t properties_count = 0;
         ImVector<VkExtensionProperties> properties;
         vkEnumerateDeviceExtensionProperties(m_PhysicalDevice, nullptr, &properties_count, nullptr);
-        properties.resize(properties_count);
-        vkEnumerateDeviceExtensionProperties(m_PhysicalDevice, nullptr, &properties_count, properties.Data);
+        if (properties_count > 0) {
+            properties.resize(properties_count);
+            vkEnumerateDeviceExtensionProperties(m_PhysicalDevice, nullptr, &properties_count, properties.Data);
+        }
 #ifdef VK_KHR_PORTABILITY_SUBSET_EXTENSION_NAME
         if (IsExtensionAvailable(properties, VK_KHR_PORTABILITY_SUBSET_EXTENSION_NAME))
             device_extensions.push_back(VK_KHR_PORTABILITY_SUBSET_EXTENSION_NAME);
@@ -214,11 +248,11 @@ bool VulkanGraphics::Create() {
         wd->Surface = surface;
 
         // Check for WSI support
-        VkBool32 res;
+        VkBool32 res = VK_FALSE;
         vkGetPhysicalDeviceSurfaceSupportKHR(m_PhysicalDevice, m_QueueFamily, wd->Surface, &res);
         if (res != VK_TRUE) {
-            fprintf(stderr, "Error no WSI support on physical device 0\n");
-            exit(-1);
+            LOGE("Error no WSI support on physical device 0");
+            abort();
         }
         // Select Surface Format
         const VkFormat requestSurfaceImageFormat[] = {VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_R8G8B8A8_UNORM,
@@ -240,7 +274,10 @@ bool VulkanGraphics::Create() {
         //printf("[vulkan] Selected PresentMode = %d\n", wd->PresentMode);
 
         // Create SwapChain, RenderPass, Framebuffer, etc.
-        IM_ASSERT(m_MinImageCount >= 2);
+        if (m_MinImageCount < 2) {
+            LOGE("m_MinImageCount (%u) must be >= 2", m_MinImageCount);
+            abort();
+        }
         ImGui_ImplVulkanH_CreateOrResizeWindow(m_Instance, m_PhysicalDevice, m_Device, wd.get(), m_QueueFamily,
                                                m_Allocator,
                                                (int) m_Width, (int) m_Height, m_MinImageCount);
@@ -269,6 +306,12 @@ void VulkanGraphics::Setup() {
 }
 
 void VulkanGraphics::PrepareFrame(bool resize) {
+    // 修复核心 Bug：
+    //   原逻辑：m_SwapChainRebuild 为 true 但窗口尺寸未变化时，重建分支不进入，
+    //          m_SwapChainRebuild 永远不清除，导致 Render 每帧跳过 present，
+    //          UI 永久黑屏。
+    //   修复方案：只要 m_SwapChainRebuild 或 resize 触发，就进入重建流程（不依赖尺寸变化），
+    //            仅在"尺寸确实变化"时才 usleep(500ms) 以避免误伤掉帧。
     if (m_SwapChainRebuild || resize) {
         int width = ANativeWindow_getWidth(m_Window);
         int height = ANativeWindow_getHeight(m_Window);
@@ -277,17 +320,21 @@ void VulkanGraphics::PrepareFrame(bool resize) {
             m_LastHeight = height;
         }
         if (width > 0 && height > 0) {
-            if (width != m_LastWidth || height != m_LastHeight) {
-                //切屏休息半秒
+            bool size_changed = (width != m_LastWidth || height != m_LastHeight);
+            // 尺寸变化（切屏）才休息半秒；仅 SwapChain 失效时直接重建，避免周期性掉帧
+            if (size_changed) {
                 usleep(500000);
-                m_LastWidth = width;
-                m_LastHeight = height;
-                ImGui_ImplVulkan_SetMinImageCount(m_MinImageCount);
-                ImGui_ImplVulkanH_CreateOrResizeWindow(m_Instance, m_PhysicalDevice, m_Device, wd.get(),
-                                                       m_QueueFamily, m_Allocator, width, height, m_MinImageCount);
-                wd->FrameIndex = 0;
-                m_SwapChainRebuild = false;
             }
+            m_LastWidth = width;
+            m_LastHeight = height;
+            ImGui_ImplVulkan_SetMinImageCount(m_MinImageCount);
+            ImGui_ImplVulkanH_CreateOrResizeWindow(m_Instance, m_PhysicalDevice, m_Device, wd.get(),
+                                                   m_QueueFamily, m_Allocator, width, height, m_MinImageCount);
+            wd->FrameIndex = 0;
+            m_SwapChainRebuild = false;
+        } else {
+            // 窗口尺寸非正（例如最小化/未就绪），清掉标志，避免每帧重复进入
+            m_SwapChainRebuild = false;
         }
     }
     ImGui_ImplVulkan_NewFrame();
@@ -364,7 +411,6 @@ void VulkanGraphics::Render(ImDrawData *drawData) {
     {
         if (m_SwapChainRebuild)
             return;
-        VkSemaphore render_complete_semaphore = wd->FrameSemaphores[wd->SemaphoreIndex].RenderCompleteSemaphore;
         VkPresentInfoKHR info = {};
         info.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
         info.waitSemaphoreCount = 1;
@@ -372,34 +418,54 @@ void VulkanGraphics::Render(ImDrawData *drawData) {
         info.swapchainCount = 1;
         info.pSwapchains = &wd->Swapchain;
         info.pImageIndices = &wd->FrameIndex;
-        VkResult err = vkQueuePresentKHR(m_Queue, &info);
-        if (err == VK_ERROR_OUT_OF_DATE_KHR /*|| err == VK_SUBOPTIMAL_KHR*/) {
+        VkResult present_err = vkQueuePresentKHR(m_Queue, &info);
+        if (present_err == VK_ERROR_OUT_OF_DATE_KHR /*|| present_err == VK_SUBOPTIMAL_KHR*/) {
             m_SwapChainRebuild = true;
             return;
         }
-        //check_vk_result(err);
+        //check_vk_result(present_err);
         wd->SemaphoreIndex = (wd->SemaphoreIndex + 1) % wd->SemaphoreCount; // Now we can use the next set of semaphores
     }
 }
 
 void VulkanGraphics::PrepareShutdown() {
+    if (m_Device == VK_NULL_HANDLE) {
+        return;
+    }
     VkResult err = vkDeviceWaitIdle(m_Device);
     check_vk_result(err);
     ImGui_ImplVulkan_Shutdown();
 }
 
 void VulkanGraphics::Cleanup() {
-    ImGui_ImplVulkanH_DestroyWindow(m_Instance, m_Device, wd.get(), m_Allocator);
-    vkDestroyDescriptorPool(m_Device, m_DescriptorPool, m_Allocator);
+    // 修复：所有资源释放前判空，避免 Create 半路失败后 Cleanup 时对 VK_NULL_HANDLE 操作
+    if (wd) {
+        if (m_Instance != VK_NULL_HANDLE && m_Device != VK_NULL_HANDLE) {
+            ImGui_ImplVulkanH_DestroyWindow(m_Instance, m_Device, wd.get(), m_Allocator);
+        }
+        wd.reset();
+    }
+    if (m_DescriptorPool != VK_NULL_HANDLE && m_Device != VK_NULL_HANDLE) {
+        vkDestroyDescriptorPool(m_Device, m_DescriptorPool, m_Allocator);
+        m_DescriptorPool = VK_NULL_HANDLE;
+    }
 
 #ifdef APP_USE_VULKAN_DEBUG_REPORT
     // Remove the debug report callback
+    // 注意：此分支同 Create() 中的 debug report 分支，标识符 g_Instance / g_DebugReport / g_Allocator
+    // 在本类中不存在，启用前需替换为 m_Instance / m_DebugReport / m_Allocator。
     auto vkDestroyDebugReportCallbackEXT = (PFN_vkDestroyDebugReportCallbackEXT)vkGetInstanceProcAddr(g_Instance, "vkDestroyDebugReportCallbackEXT");
     vkDestroyDebugReportCallbackEXT(g_Instance, g_DebugReport, g_Allocator);
 #endif // APP_USE_VULKAN_DEBUG_REPORT
 
-    vkDestroyDevice(m_Device, m_Allocator);
-    vkDestroyInstance(m_Instance, m_Allocator);
+    if (m_Device != VK_NULL_HANDLE) {
+        vkDestroyDevice(m_Device, m_Allocator);
+        m_Device = VK_NULL_HANDLE;
+    }
+    if (m_Instance != VK_NULL_HANDLE) {
+        vkDestroyInstance(m_Instance, m_Allocator);
+        m_Instance = VK_NULL_HANDLE;
+    }
 }
 
 // Helper function to find Vulkan memory type bits. See ImGui_ImplVulkan_MemoryType() in imgui_impl_vulkan.cpp
@@ -415,12 +481,21 @@ uint32_t VulkanGraphics::findMemoryType(uint32_t type_filter, VkMemoryPropertyFl
 }
 
 BaseTexData *VulkanGraphics::LoadTexture(BaseTexData *tex, void *pixel_data) {
+    // 修复：参数判空。原实现直接解引用会崩溃
+    if (tex == nullptr || pixel_data == nullptr) {
+        LOGE("LoadTexture: null argument (tex=%p, pixel=%p)", tex, pixel_data);
+        return nullptr;
+    }
+    if (tex->Width == 0 || tex->Height == 0 || tex->Channels == 0) {
+        LOGE("LoadTexture: invalid dimensions (%ux%u, channels=%u)", tex->Width, tex->Height, tex->Channels);
+        return nullptr;
+    }
+
     auto *tex_data = new VulkanTextureData();
     tex_data->Width = tex->Width;
     tex_data->Height = tex->Height;
     tex_data->Channels = tex->Channels;
 
-    // tex_data->UserData=
     // Calculate allocation size (in number of bytes)
     size_t image_size = tex_data->Width * tex_data->Height * tex_data->Channels;
 
@@ -449,6 +524,11 @@ BaseTexData *VulkanGraphics::LoadTexture(BaseTexData *tex, void *pixel_data) {
         alloc_info.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
         alloc_info.allocationSize = req.size;
         alloc_info.memoryTypeIndex = findMemoryType(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        // 修复：findMemoryType 未命中时返回 0xFFFFFFFF，直接使用会崩溃
+        if (alloc_info.memoryTypeIndex == 0xFFFFFFFF) {
+            LOGE("LoadTexture: no memory type for DEVICE_LOCAL");
+            abort();
+        }
         err = vkAllocateMemory(m_Device, &alloc_info, m_Allocator, &tex_data->ImageMemory);
         check_vk_result(err);
         err = vkBindImageMemory(m_Device, tex_data->Image, tex_data->ImageMemory, 0);
@@ -505,6 +585,10 @@ BaseTexData *VulkanGraphics::LoadTexture(BaseTexData *tex, void *pixel_data) {
         alloc_info.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
         alloc_info.allocationSize = req.size;
         alloc_info.memoryTypeIndex = findMemoryType(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+        if (alloc_info.memoryTypeIndex == 0xFFFFFFFF) {
+            LOGE("LoadTexture: no memory type for HOST_VISIBLE");
+            abort();
+        }
         err = vkAllocateMemory(m_Device, &alloc_info, m_Allocator, &tex_data->UploadBufferMemory);
         check_vk_result(err);
         err = vkBindBufferMemory(m_Device, tex_data->UploadBuffer, tex_data->UploadBufferMemory, 0);
@@ -527,7 +611,6 @@ BaseTexData *VulkanGraphics::LoadTexture(BaseTexData *tex, void *pixel_data) {
     }
 
     // Create a command buffer that will perform following steps when hit in the command queue.
-    // TODO: this works in the example, but may need input if this is an acceptable way to access the pool/create the command buffer.
     VkCommandPool command_pool = wd->Frames[wd->FrameIndex].CommandPool;
     VkCommandBuffer command_buffer;
     {
@@ -608,14 +691,38 @@ BaseTexData *VulkanGraphics::LoadTexture(BaseTexData *tex, void *pixel_data) {
 }
 
 void VulkanGraphics::RemoveTexture(BaseTexData *tex) {
+    // 修复：参数判空
+    if (tex == nullptr) {
+        return;
+    }
     auto *tex_data = (VulkanTextureData *) (tex);
-    vkFreeMemory(m_Device, tex_data->UploadBufferMemory, nullptr);
-    vkDestroyBuffer(m_Device, tex_data->UploadBuffer, nullptr);
-    vkDestroySampler(m_Device, tex_data->Sampler, nullptr);
-    vkDestroyImageView(m_Device, tex_data->ImageView, nullptr);
-    vkDestroyImage(m_Device, tex_data->Image, nullptr);
-    vkFreeMemory(m_Device, tex_data->ImageMemory, nullptr);
-    ImGui_ImplVulkan_RemoveTexture((VkDescriptorSet) tex_data->DS);
+    if (tex_data->UploadBufferMemory != VK_NULL_HANDLE) {
+        vkFreeMemory(m_Device, tex_data->UploadBufferMemory, nullptr);
+        tex_data->UploadBufferMemory = VK_NULL_HANDLE;
+    }
+    if (tex_data->UploadBuffer != VK_NULL_HANDLE) {
+        vkDestroyBuffer(m_Device, tex_data->UploadBuffer, nullptr);
+        tex_data->UploadBuffer = VK_NULL_HANDLE;
+    }
+    if (tex_data->Sampler != VK_NULL_HANDLE) {
+        vkDestroySampler(m_Device, tex_data->Sampler, nullptr);
+        tex_data->Sampler = VK_NULL_HANDLE;
+    }
+    if (tex_data->ImageView != VK_NULL_HANDLE) {
+        vkDestroyImageView(m_Device, tex_data->ImageView, nullptr);
+        tex_data->ImageView = VK_NULL_HANDLE;
+    }
+    if (tex_data->Image != VK_NULL_HANDLE) {
+        vkDestroyImage(m_Device, tex_data->Image, nullptr);
+        tex_data->Image = VK_NULL_HANDLE;
+    }
+    if (tex_data->ImageMemory != VK_NULL_HANDLE) {
+        vkFreeMemory(m_Device, tex_data->ImageMemory, nullptr);
+        tex_data->ImageMemory = VK_NULL_HANDLE;
+    }
+    if (tex_data->DS != nullptr) {
+        ImGui_ImplVulkan_RemoveTexture((VkDescriptorSet) tex_data->DS);
+        tex_data->DS = nullptr;
+    }
     delete tex_data;
 }
-
