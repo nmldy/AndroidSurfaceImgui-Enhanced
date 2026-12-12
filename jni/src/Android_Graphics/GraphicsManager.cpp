@@ -17,6 +17,8 @@ std::unique_ptr<AndroidImgui> GraphicsManager::getGraphicsInterface(GraphicsAPI 
             std::unique_ptr<AndroidImgui> at = std::make_unique<VulkanGraphics>();
             return at;
         };
+        default:
+            // 修复：补充 default 分支，避免未定义行为
+            return nullptr;
     }
-    return nullptr;
 }
