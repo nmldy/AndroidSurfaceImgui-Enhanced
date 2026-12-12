@@ -30,9 +30,24 @@ int main(int argc, char *argv[]) {
         graphics->Shutdown();
         return -1;
     }
-    graphics->Init_Render(::window, native_window_screen_x, native_window_screen_y);
+
+    // 修复：检查 Init_Render 返回值。
+    //   若失败，graphics 处于未初始化状态（context / 后端均未就绪），
+    //   继续走 Touch::Init / init_My_drawdata / 主循环无意义且不安全，
+    //   直接清理后退出。
+    if (!graphics->Init_Render(::window, native_window_screen_x, native_window_screen_y)) {
+        LOGE("Failed to init render backend, abort.");
+        graphics->Shutdown();                            // 内部已做状态判空
+        android::ANativeWindowCreator::Destroy(::window);
+        ::window = nullptr;
+        return -1;
+    }
     
-    Touch::Init({(float)::abs_ScreenX, (float)::abs_ScreenY}, false); //最后一个参数改成true 只监听
+    // 修复：Touch::Init 失败不中断主循环（UI 仍可显示，仅触摸失效），
+    //   但打日志便于排查设备权限 / 驱动枚举问题。
+    if (!Touch::Init({(float)::abs_ScreenX, (float)::abs_ScreenY}, false)) {
+        LOGE("Touch::Init failed, touch input disabled.");
+    }
     Touch::setOrientation(displayInfo.orientation);
 
     ::init_My_drawdata(); //初始化绘制数据
@@ -61,5 +76,14 @@ int main(int argc, char *argv[]) {
     graphics->Shutdown();
     android::ANativeWindowCreator::Destroy(::window);
     ::window = nullptr;
+
+    // 修复：显式关闭触摸子系统。
+    //   原实现从未调用 Touch::Close()，导致退出时：
+    //     1) EVIOCGRAB 未释放，app 退出后系统触摸会短暂失灵
+    //     2) /dev/uinput 虚拟设备未销毁，/dev/input/ 残留设备节点
+    //     3) TypeA 工作线程未 join，进程退出时被强杀
+    //   Touch::Close() 内部已判 initialized，即便 Init 未成功调用也是安全的空操作。
+    Touch::Close();
+
     return 0;
 }
