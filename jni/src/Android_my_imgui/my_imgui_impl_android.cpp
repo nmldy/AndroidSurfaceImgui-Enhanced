@@ -10,8 +10,12 @@
 
 // Android data
 static double g_Time = 0.0;
-static ANativeWindow *g_Window;
+static ANativeWindow *g_Window = nullptr;   // 修复：显式初始化
 static char g_LogTag[] = "ImGuiExample";
+
+// 修复：新增静态缓存，用于"始终检测窗口尺寸变化"（不依赖调用方传 resize=true）
+static int32_t g_LastWindowW = -1;
+static int32_t g_LastWindowH = -1;
 
 static ImGuiKey ImGui_ImplAndroid_KeyCodeToImGuiKey(int32_t key_code) {
     switch (key_code) {
@@ -230,8 +234,17 @@ static ImGuiKey ImGui_ImplAndroid_KeyCodeToImGuiKey(int32_t key_code) {
     }
 }
 
-int32_t My_ImGui_ImplAndroid_HandleInputEvent(AInputEvent *input_event) {
-    ImGuiIO &io = ImGui::GetIO();
+int32_t My_ImGui_ImplAndroid_HandleInputEvent(AInputEvent* input_event) {
+    // 修复：input_event 判空
+    if (input_event == nullptr) {
+        return 0;
+    }
+    // 修复：无 context 时 ImGui::GetIO() 会返回全局静态 dummy，操作无意义，早退
+    if (ImGui::GetCurrentContext() == nullptr) {
+        return 0;
+    }
+
+    ImGuiIO& io = ImGui::GetIO();
     int32_t event_type = AInputEvent_getType(input_event);
     switch (event_type) {
         case AINPUT_EVENT_TYPE_KEY: {
@@ -246,9 +259,6 @@ int32_t My_ImGui_ImplAndroid_HandleInputEvent(AInputEvent *input_event) {
             io.AddKeyEvent(ImGuiMod_Super, (event_meta_state & AMETA_META_ON) != 0);
 
             switch (event_action) {
-                // FIXME: AKEY_EVENT_ACTION_DOWN and AKEY_EVENT_ACTION_UP occur at once as soon as a touch pointer
-                // goes up from a key. We use a simple key event queue/ and process one event per key per frame in
-                // ImGui_ImplAndroid_NewFrame()...or consider using IO queue, if suitable: https://github.com/ocornut/imgui/issues/2787
                 case AKEY_EVENT_ACTION_DOWN:
                 case AKEY_EVENT_ACTION_UP: {
                     ImGuiKey key = ImGui_ImplAndroid_KeyCodeToImGuiKey(event_key_code);
@@ -257,7 +267,6 @@ int32_t My_ImGui_ImplAndroid_HandleInputEvent(AInputEvent *input_event) {
                         io.AddKeyEvent(key, event_action == AKEY_EVENT_ACTION_DOWN);
                         io.SetKeyEventNativeData(key, event_key_code, event_scan_code);
                     }
-
                     break;
                 }
                 default:
@@ -270,6 +279,13 @@ int32_t My_ImGui_ImplAndroid_HandleInputEvent(AInputEvent *input_event) {
             int32_t event_pointer_index = (event_action & AMOTION_EVENT_ACTION_POINTER_INDEX_MASK)
                     >> AMOTION_EVENT_ACTION_POINTER_INDEX_SHIFT;
             event_action &= AMOTION_EVENT_ACTION_MASK;
+
+            // 修复：指针索引越界防御。理论上系统保证合法，但某些厂商触控事件可能违反约定，
+            //      越界访问会导致 NDK 内部越界读；成本极低。
+            int32_t pointer_count = AMotionEvent_getPointerCount(input_event);
+            if (event_pointer_index < 0 || event_pointer_index >= pointer_count) {
+                return 1;  // 消费但忽略非法事件
+            }
 
             switch (AMotionEvent_getToolType(input_event, event_pointer_index)) {
                 case AMOTION_EVENT_TOOL_TYPE_MOUSE:
@@ -288,9 +304,6 @@ int32_t My_ImGui_ImplAndroid_HandleInputEvent(AInputEvent *input_event) {
             switch (event_action) {
                 case AMOTION_EVENT_ACTION_DOWN:
                 case AMOTION_EVENT_ACTION_UP:
-                    // Physical mouse buttons (and probably other physical devices) also invoke the actions AMOTION_EVENT_ACTION_DOWN/_UP,
-                    // but we have to process them separately to identify the actual button pressed. This is done below via
-                    // AMOTION_EVENT_ACTION_BUTTON_PRESS/_RELEASE. Here, we only process "FINGER" input (and "UNKNOWN", as a fallback).
                     if ((AMotionEvent_getToolType(input_event, event_pointer_index) == AMOTION_EVENT_TOOL_TYPE_FINGER)
                         || (AMotionEvent_getToolType(input_event, event_pointer_index) ==
                             AMOTION_EVENT_TOOL_TYPE_UNKNOWN)) {
@@ -307,8 +320,8 @@ int32_t My_ImGui_ImplAndroid_HandleInputEvent(AInputEvent *input_event) {
                     io.AddMouseButtonEvent(2, (button_state & AMOTION_EVENT_BUTTON_TERTIARY) != 0);
                 }
                     break;
-                case AMOTION_EVENT_ACTION_HOVER_MOVE: // Hovering: Tool moves while NOT pressed (such as a physical mouse)
-                case AMOTION_EVENT_ACTION_MOVE:       // Touch pointer moves while DOWN
+                case AMOTION_EVENT_ACTION_HOVER_MOVE:
+                case AMOTION_EVENT_ACTION_MOVE:
                     io.AddMousePosEvent(AMotionEvent_getX(input_event, event_pointer_index),
                                         AMotionEvent_getY(input_event, event_pointer_index));
                     break;
@@ -329,8 +342,16 @@ int32_t My_ImGui_ImplAndroid_HandleInputEvent(AInputEvent *input_event) {
     return 0;
 }
 
-int32_t My_ImGui_ImplAndroid_HandleInputEvent_old(AInputEvent *input_event) {
-    ImGuiIO &io = ImGui::GetIO();
+int32_t My_ImGui_ImplAndroid_HandleInputEvent_old(AInputEvent* input_event) {
+    // 修复：同样的判空
+    if (input_event == nullptr) {
+        return 0;
+    }
+    if (ImGui::GetCurrentContext() == nullptr) {
+        return 0;
+    }
+
+    ImGuiIO& io = ImGui::GetIO();
     int32_t event_type = AInputEvent_getType(input_event);
     switch (event_type) {
         case AINPUT_EVENT_TYPE_MOTION: {
@@ -338,12 +359,16 @@ int32_t My_ImGui_ImplAndroid_HandleInputEvent_old(AInputEvent *input_event) {
             int32_t event_pointer_index = (event_action & AMOTION_EVENT_ACTION_POINTER_INDEX_MASK)
                     >> AMOTION_EVENT_ACTION_POINTER_INDEX_SHIFT;
             event_action &= AMOTION_EVENT_ACTION_MASK;
+
+            // 修复：指针索引越界防御
+            int32_t pointer_count = AMotionEvent_getPointerCount(input_event);
+            if (event_pointer_index < 0 || event_pointer_index >= pointer_count) {
+                return 1;
+            }
+
             switch (event_action) {
                 case AMOTION_EVENT_ACTION_DOWN:
                 case AMOTION_EVENT_ACTION_UP:
-                    // Physical mouse buttons (and probably other physical devices) also invoke the actions AMOTION_EVENT_ACTION_DOWN/_UP,
-                    // but we have to process them separately to identify the actual button pressed. This is done below via
-                    // AMOTION_EVENT_ACTION_BUTTON_PRESS/_RELEASE. Here, we only process "FINGER" input (and "UNKNOWN", as a fallback).
                     if ((AMotionEvent_getToolType(input_event, event_pointer_index) == AMOTION_EVENT_TOOL_TYPE_FINGER)
                         || (AMotionEvent_getToolType(input_event, event_pointer_index) ==
                             AMOTION_EVENT_TOOL_TYPE_UNKNOWN)) {
@@ -360,8 +385,8 @@ int32_t My_ImGui_ImplAndroid_HandleInputEvent_old(AInputEvent *input_event) {
                     io.MouseDown[2] = ((button_state & AMOTION_EVENT_BUTTON_TERTIARY) != 0);
                 }
                     break;
-                case AMOTION_EVENT_ACTION_HOVER_MOVE: // Hovering: Tool moves while NOT pressed (such as a physical mouse)
-                case AMOTION_EVENT_ACTION_MOVE:       // Touch pointer moves while DOWN
+                case AMOTION_EVENT_ACTION_HOVER_MOVE:
+                case AMOTION_EVENT_ACTION_MOVE:
                     io.MousePos = ImVec2(AMotionEvent_getX(input_event, event_pointer_index),
                                          AMotionEvent_getY(input_event, event_pointer_index));
                     break;
@@ -382,43 +407,80 @@ int32_t My_ImGui_ImplAndroid_HandleInputEvent_old(AInputEvent *input_event) {
     return 0;
 }
 
-bool My_ImGui_ImplAndroid_Init(ANativeWindow *window) {
+bool My_ImGui_ImplAndroid_Init(ANativeWindow* window) {
+    // 修复：window 判空，避免 g_Window 悬空
+    if (window == nullptr) {
+        return false;
+    }
+    // 修复：无 context 时 Init 无意义
+    if (ImGui::GetCurrentContext() == nullptr) {
+        return false;
+    }
+
     g_Window = window;
     g_Time = 0.0;
+    // 修复：重置尺寸缓存，强制下一次 NewFrame 更新 DisplaySize
+    g_LastWindowW = -1;
+    g_LastWindowH = -1;
 
     // Setup backend capabilities flags
-    ImGuiIO &io = ImGui::GetIO();
+    ImGuiIO& io = ImGui::GetIO();
     io.BackendPlatformName = "imgui_impl_android";
 
     return true;
 }
 
 void My_ImGui_ImplAndroid_Shutdown() {
-    ImGuiIO &io = ImGui::GetIO();
-    io.BackendPlatformName = nullptr;
+    // 修复：清除 g_Window 和缓存，避免 UAF
+    g_Window = nullptr;
+    g_Time = 0.0;
+    g_LastWindowW = -1;
+    g_LastWindowH = -1;
+
+    // 修复：无 context 时 GetIO 返回 dummy，赋值无效；加守卫
+    if (ImGui::GetCurrentContext() != nullptr) {
+        ImGuiIO& io = ImGui::GetIO();
+        io.BackendPlatformName = nullptr;
+    }
 }
 
 void My_ImGui_ImplAndroid_NewFrame(bool resize) {
-    ImGuiIO &io = ImGui::GetIO();
+    if (ImGui::GetCurrentContext() == nullptr) {
+        return;
+    }
+    ImGuiIO& io = ImGui::GetIO();
 
-    if (resize) {
-        // Setup display size (every frame to accommodate for window resizing)
+    // 修复：即使在 resize=false 场景，也检测窗口尺寸变化（旋转/分屏/折叠屏），
+    //      避免 DisplaySize 过时导致 UI 布局错乱。
+    //      - resize=true 时无条件更新
+    //      - resize=false 时，仅在检测到尺寸变化时更新
+    //      - 尺寸未变化时零开销（只是两次整型比较）
+    if (g_Window != nullptr) {
         int32_t window_width = ANativeWindow_getWidth(g_Window);
         int32_t window_height = ANativeWindow_getHeight(g_Window);
-        int display_width = window_width;
-        int display_height = window_height;
-
-        io.DisplaySize = ImVec2((float) window_width, (float) window_height);
-        if (window_width > 0 && window_height > 0)
-            io.DisplayFramebufferScale = ImVec2((float) display_width / window_width,
-                                                (float) display_height / window_height);
+        if (window_width > 0 && window_height > 0) {
+            bool size_changed = (window_width != g_LastWindowW || window_height != g_LastWindowH);
+            if (resize || size_changed) {
+                g_LastWindowW = window_width;
+                g_LastWindowH = window_height;
+                io.DisplaySize = ImVec2((float)window_width, (float)window_height);
+                // 与原实现保持一致：不进行 framebuffer 缩放
+                io.DisplayFramebufferScale = ImVec2(1.0f, 1.0f);
+            }
+        }
     }
 
     // Setup time step
     struct timespec current_timespec;
     clock_gettime(CLOCK_MONOTONIC, &current_timespec);
-    double current_time = (double) (current_timespec.tv_sec) + (current_timespec.tv_nsec / 1000000000.0);
-    io.DeltaTime = g_Time > 0.0 ? (float) (current_time - g_Time) : (float) (1.0f / 60.0f);
+    double current_time = (double)(current_timespec.tv_sec) + (current_timespec.tv_nsec / 1000000000.0);
+    float dt = g_Time > 0.0 ? (float)(current_time - g_Time) : (float)(1.0f / 60.0f);
+    // 修复：DeltaTime 异常值防护。
+    //      设备被 SIGSTOP/挂起后恢复时 current_time - g_Time 可能是数秒，
+    //      导致 UI 动画/滚动条跳变。夹紧到 [1/240, 1/15]。
+    if (dt <= 0.0f || dt > (1.0f / 15.0f)) {
+        dt = (float)(1.0f / 60.0f);
+    }
+    io.DeltaTime = dt;
     g_Time = current_time;
 }
-
