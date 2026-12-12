@@ -2,11 +2,20 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <cmath>
-#include <linux/input.h>
-#include <linux/uinput.h>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <ctime>
+#include <string>
 #include <vector>
 #include <thread>
+#include <mutex>
+#include <functional>
 #include <unordered_map>
+#include <pthread.h>
+#include <sys/select.h>
+#include <linux/input.h>
+#include <linux/uinput.h>
 #include "spinlock.h"
 
 #include "imgui.h"
@@ -32,7 +41,7 @@ namespace Touch {
 
     static std::vector<Device> devices;
 
-    static int nowfd;
+    static int nowfd = 0;   // 修复：显式初始化
 
     static int orientation = 0;
 
@@ -46,7 +55,16 @@ namespace Touch {
 
     static spinlock lock;
 
+    // 修复（P0）：新增内部线程句柄列表，用于 Close() 时安全 join。
+    // 该项为内部实现细节，不改变任何对外 API。
+    static std::vector<pthread_t> g_threadIds;
+
     void Upload() {
+        // 修复（P0）：无初始化时直接返回，避免 write(0, ...) 打到 stdin。
+        if (nowfd <= 0) {
+            return;
+        }
+
         static bool isFirstDown = true;
         int tmpCnt = 0, tmpCnt2 = 0;
         for (auto &device: devices) {
@@ -121,59 +139,6 @@ namespace Touch {
         }
     }
 
-
-    /*void *TypeB(void *arg) {
-        int i = (int) (long) arg;
-        Device &device = devices[i];
-        int latest = 0;
-        input_event inputEvent[64]{0};
-
-        while (Touch_initialized) {
-            auto readSize = (int32_t) read(origfd[i], inputEvent, sizeof(inputEvent));
-            if (readSize <= 0 || (readSize % sizeof(input_event)) != 0) {
-                continue;
-            }
-            size_t count = size_t(readSize) / sizeof(input_event);
-            for (size_t j = 0; j < count; j++) {
-                input_event &ie = inputEvent[j];
-                if (latest < 0)
-                    latest = 0;
-                if (latest >= 10)
-                    continue;
-                if (ie.code == ABS_MT_TRACKING_ID) {
-                    if (ie.value < 0) {
-                        Finger[i][latest].isDown = false;
-                    } else {
-                        Finger[i][latest].isDown = true;
-                    }
-                    Finger[i][latest].id = (i * 2 + 1) * maxF + ie.value;
-                    continue;
-                }
-                if (ie.code == ABS_MT_POSITION_X) {
-                    Finger[i][latest].isDown = true;
-                    Finger[i][latest].x = (int) (ie.value * S2TX);
-                    continue;
-                }
-                if (ie.code == ABS_MT_POSITION_Y) {
-                    Finger[i][latest].isDown = true;
-                    Finger[i][latest].y = (int) (ie.value * S2TY);
-                    continue;
-                }
-                if (ie.code == SYN_MT_REPORT) {
-                    latest += 1;
-                    continue;
-                }
-                if (ie.code == SYN_REPORT) {
-                    Upload();
-                    memset(&Finger[i][0], 0, sizeof(Finger) * 10);
-                    latest = -1;
-                    continue;
-                }
-            }
-        }
-        return nullptr;
-    }*/
-
     static void *TypeA(void *arg) {
         int i = (int) (long) arg;
         Device &device = devices[i];
@@ -182,6 +147,17 @@ namespace Touch {
         input_event inputEvent[64]{0};
 
         while (initialized) {
+            // 修复（P0）：使用 select 带 100ms 超时，让 Close() 里 initialized=false
+            //       能及时让线程退出，避免 pthread_join 死等阻塞 read()。
+            fd_set fds;
+            FD_ZERO(&fds);
+            FD_SET(device.fd, &fds);
+            struct timeval tv{0, 100000};   // 100ms
+            int sel_ret = select(device.fd + 1, &fds, nullptr, nullptr, &tv);
+            if (sel_ret <= 0) {
+                continue;   // 超时或错误，回到 while 检查
+            }
+
             auto readSize = (int32_t) read(device.fd, inputEvent, sizeof(inputEvent));
             if (readSize <= 0 || (readSize % sizeof(input_event)) != 0) {
                 continue;
@@ -193,7 +169,16 @@ namespace Touch {
                 input_event &ie = inputEvent[j];
                 if (ie.type == EV_ABS) {
                     if (ie.code == ABS_MT_SLOT) {
-                        latest = ie.value;
+                        // 修复（P0，关键）：slot 值来自物理设备，必须做边界检查，
+                        //       越界写 device.Finger[latest] 会破坏内存。
+                        //       超出 [0, maxF) 时置 -1，后续 ABS 事件跳过，
+                        //       但 SYN_REPORT 仍正常触发上传（不影响其他 slot）。
+                        int slot = ie.value;
+                        latest = (slot >= 0 && slot < maxF) ? slot : -1;
+                        continue;
+                    }
+                    if (latest < 0) {
+                        // 无效 slot，跳过该 ABS 事件
                         continue;
                     }
                     if (ie.code == ABS_MT_TRACKING_ID) {
@@ -217,18 +202,25 @@ namespace Touch {
                     }
                 }
                 if (ie.code == SYN_REPORT) {
-                    if (ImGui::GetCurrentContext() != nullptr) {
-                        ImGuiIO &io = ImGui::GetIO();
-                        if (device.Finger[latest].isDown) {
-                            auto pos = Touch2Screen(device.Finger[latest].pos);
-                            io.MousePos = ImVec2(pos.x, pos.y);
-                            io.MouseDown[0] = true;
-                        } else {
-                            io.MouseDown[0] = false;
+                    // 修复（P0）：latest 为 -1 时不访问 Finger[latest]
+                    if (latest >= 0 && latest < maxF) {
+                        if (ImGui::GetCurrentContext() != nullptr) {
+                            ImGuiIO &io = ImGui::GetIO();
+                            if (device.Finger[latest].isDown) {
+                                auto pos = Touch2Screen(device.Finger[latest].pos);
+                                io.MousePos = ImVec2(pos.x, pos.y);
+                                io.MouseDown[0] = true;
+                            } else {
+                                io.MouseDown[0] = false;
+                            }
                         }
                     }
 
                     if (!readOnly) {
+                        // 修复（P0）：Upload() 与 callback 均涉及共享状态
+                        //       （isFirstDown / input.event[] / devices[]），
+                        //       必须与 Down()/Up()/Move() 的 Upload() 串行化，
+                        //       此处已持有 lock，同一临界区内调用即可。
                         if (callback) {
                             callback(&devices);
                         } else {
@@ -255,7 +247,18 @@ namespace Touch {
             if (res < bits_size)
                 break;
             bits_size = res + 16;
-            bits = (uint8_t *) realloc(bits, bits_size * 2);
+            // 修复（P1）：realloc 失败必须检查
+            uint8_t *new_bits = (uint8_t *) realloc(bits, bits_size * 2);
+            if (!new_bits) {
+                free(bits);
+                return false;
+            }
+            bits = new_bits;
+        }
+        if (res < 0) {
+            // 修复（P1）：ioctl 失败时提前返回，避免后续 for 循环读越界
+            free(bits);
+            return false;
         }
         for (j = 0; j < res; j++) {
             for (k = 0; k < 8; k++)
@@ -281,6 +284,7 @@ namespace Touch {
     bool Init(const My_Vector2 &s, bool p_readOnly) {
         Close();
         devices.clear();
+        g_threadIds.clear();
         My_Vector2 size = s;
         readOnly = p_readOnly;
         if (size.x > size.y) {
@@ -288,21 +292,31 @@ namespace Touch {
         } else {
             screenSize = {size.y, size.x};
         }
+
+        // 修复（P2）：srand 幂等调用，保证 rand() 序列在多次 Init() 间不同
+        static std::once_flag srand_once;
+        std::call_once(srand_once, []() { srand((unsigned) time(nullptr)); });
+
         DIR *dir = opendir("/dev/input/");
         if (!dir) {
             return false;
         }
 
+        // 修复（P1）：枚举时直接收集所有 event* 文件名，避免依赖编号连续。
+        //       原实现假设 event0..eventN 全部存在，编号不连续时会漏掉设备。
+        std::vector<std::string> eventFiles;
         dirent *ptr = NULL;
-        int eventCount = 0;
         while ((ptr = readdir(dir)) != NULL) {
-            if (strstr(ptr->d_name, "event"))
-                eventCount++;
+            if (strstr(ptr->d_name, "event")) {
+                eventFiles.push_back(ptr->d_name);
+            }
         }
+        // 修复（P1）：closedir 释放 dir 句柄
+        closedir(dir);
 
         char temp[128];
-        for (int i = 0; i <= eventCount; i++) {
-            sprintf(temp, "/dev/input/event%d", i);
+        for (const auto &name : eventFiles) {
+            snprintf(temp, sizeof(temp), "/dev/input/%s", name.c_str());
             int fd = open(temp, O_RDWR);
             if (fd < 0) {
                 continue;
@@ -326,24 +340,41 @@ namespace Touch {
             puts("获取屏幕驱动失败");
             return false;
         }
-        //LOGD("device count: %zu", devices.size());
 
         int screenX = devices[0].absX.maximum;
         int screenY = devices[0].absY.maximum;
+        // 修复（P2）：screenX/Y 非正时立刻返回，避免后续除 0 / NaN
+        if (screenX <= 0 || screenY <= 0) {
+            for (auto &device: devices) {
+                if (!readOnly) ioctl(device.fd, EVIOCGRAB, UNGRAB);
+                close(device.fd);
+                device.fd = 0;
+            }
+            devices.clear();
+            return false;
+        }
 
         if (!readOnly) {
             struct uinput_user_dev ui_dev;
             nowfd = open("/dev/uinput", O_WRONLY | O_NONBLOCK);
             if (nowfd <= 0) {
+                // 修复（P1）：打开失败时也需要把已 grab 的设备还原
+                for (auto &device: devices) {
+                    ioctl(device.fd, EVIOCGRAB, UNGRAB);
+                    close(device.fd);
+                    device.fd = 0;
+                }
+                devices.clear();
                 return false;
             }
 
             int string_len = rand() % 10 + 5;
-            char string[string_len];
+            char string[16];   // 上限 = rand()%10+5 最大 14 + null，用固定 16 而不是 VLA
             memset(&ui_dev, 0, sizeof(ui_dev));
 
             genRandomString(string, string_len);
-            strncpy(ui_dev.name, string, UINPUT_MAX_NAME_SIZE);
+            strncpy(ui_dev.name, string, UINPUT_MAX_NAME_SIZE - 1);
+            ui_dev.name[UINPUT_MAX_NAME_SIZE - 1] = '\0';
 
             ui_dev.id.bustype = 0;
             ui_dev.id.vendor = rand() % 10 + 5;
@@ -383,15 +414,23 @@ namespace Touch {
                     if (res < bits_size)
                         break;
                     bits_size = res + 16;
-                    bits = (uint8_t *) realloc(bits, bits_size * 2);
+                    // 修复（P1）：realloc 失败检查
+                    uint8_t *new_bits = (uint8_t *) realloc(bits, bits_size * 2);
+                    if (!new_bits) {
+                        free(bits);
+                        break;   // 跳到 fd 清理
+                    }
+                    bits = new_bits;
                 }
-                for (j = 0; j < res; j++) {
-                    for (k = 0; k < 8; k++)
-                        if (bits[j] & 1 << k) {
-                            if (j * 8 + k == BTN_TOUCH || j * 8 + k == BTN_TOOL_FINGER)
-                                continue;
-                            ioctl(nowfd, UI_SET_KEYBIT, j * 8 + k);
-                        }
+                if (res >= 0 && bits != nullptr) {
+                    for (j = 0; j < res; j++) {
+                        for (k = 0; k < 8; k++)
+                            if (bits[j] & 1 << k) {
+                                if (j * 8 + k == BTN_TOUCH || j * 8 + k == BTN_TOOL_FINGER)
+                                    continue;
+                                ioctl(nowfd, UI_SET_KEYBIT, j * 8 + k);
+                            }
+                    }
                 }
                 free(bits);
             }
@@ -408,16 +447,30 @@ namespace Touch {
             write(nowfd, &ui_dev, sizeof(ui_dev));
 
             if (ioctl(nowfd, UI_DEV_CREATE)) {
+                // 修复（P1）：UI_DEV_CREATE 失败时清理 nowfd 与已 grab 的设备，
+                //       避免 fd 泄漏 + EVIOCGRAB 未释放导致系统触摸失灵。
+                close(nowfd);
+                nowfd = 0;
+                for (auto &device: devices) {
+                    ioctl(device.fd, EVIOCGRAB, UNGRAB);
+                    close(device.fd);
+                    device.fd = 0;
+                }
+                devices.clear();
                 return false;
             }
         }
         initialized = true;
 
-        pthread_t t;
-        for (int i = 0; i < devices.size(); i++) {
+        // 修复（P0）：保存所有 pthread_t，用于 Close() join
+        g_threadIds.reserve(devices.size());
+        for (int i = 0; i < (int) devices.size(); i++) {
             devices[i].S2TX = (float) screenX / (float) devices[i].absX.maximum;
             devices[i].S2TY = (float) screenY / (float) devices[i].absY.maximum;
-            pthread_create(&t, nullptr, TypeA, (void *) (long) i);
+            pthread_t tid;
+            if (pthread_create(&tid, nullptr, TypeA, (void *) (long) i) == 0) {
+                g_threadIds.push_back(tid);
+            }
         }
         if (size.x > size.y) {
             std::swap(size.x, size.y);
@@ -434,6 +487,15 @@ namespace Touch {
 
     void Close() {
         if (initialized) {
+            // 修复（P0，关键）：先将 initialized 置 false，让 TypeA 线程退出循环，
+            //       然后 join 所有线程，最后才清 devices —— 避免 TypeA 持有的
+            //       Device &device 引用变成悬空（UAF）。
+            initialized = false;
+            for (auto tid : g_threadIds) {
+                pthread_join(tid, nullptr);
+            }
+            g_threadIds.clear();
+
             for (auto &device: devices) {
                 if (!readOnly)
                     ioctl(device.fd, EVIOCGRAB, UNGRAB);
@@ -446,15 +508,19 @@ namespace Touch {
                 nowfd = 0;
             }
             memset(input.event, 0, sizeof(input.event));
-            initialized = false;
             devices.clear();
         }
     }
 
     void Down(float x, float y) {
+        // 修复（P0）：devices 为空时不能访问 devices[0]
+        if (devices.empty()) {
+            return;
+        }
         lock.lock();
-        touchObj &touch = devices[0].Finger[9];
-        touch.id = 19;
+        // 修复（P2）：索引使用 maxF-1 而非硬编码 9，与 maxF 保持同步
+        touchObj &touch = devices[0].Finger[maxF - 1];
+        touch.id = 19;   // 与 TypeA 中 (0*2+1)*maxF + (maxF-1) = 19 保持一致
         touch.pos = My_Vector2(x, y) * touch_scale;
         touch.isDown = true;
         Upload();
@@ -462,6 +528,10 @@ namespace Touch {
     }
 
     void Move(touchObj *touch, float x, float y) {
+        // 修复（P0）：touch 判空 + devices 判空
+        if (touch == nullptr || devices.empty()) {
+            return;
+        }
         lock.lock();
         touch->pos = My_Vector2(x, y) * touch_scale;
         Upload();
@@ -473,8 +543,12 @@ namespace Touch {
     }
 
     void Up() {
+        // 修复（P0）：devices 判空
+        if (devices.empty()) {
+            return;
+        }
         lock.lock();
-        touchObj &touch = devices[0].Finger[9];
+        touchObj &touch = devices[0].Finger[maxF - 1];
         touch.isDown = false;
         Upload();
         lock.unlock();
