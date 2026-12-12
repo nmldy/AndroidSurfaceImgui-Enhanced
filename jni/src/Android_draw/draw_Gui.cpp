@@ -52,14 +52,33 @@ bool M_Android_LoadFont(float SizePixels) {
 	::icon_font_2 = io.Fonts->AddFontFromMemoryCompressedTTF((const void *)&font_awesome_solid_compressed_data, sizeof(font_awesome_solid_compressed_data), 0.0f, &icons_config, icons_ranges);
 
     io.Fonts->AddFontDefault();
-    return zh_font != nullptr;
+    // 修复：原代码 return zh_font != nullptr 恒为 false（zh_font 从未赋值）
+    // 改为返回图标字体是否加载成功，语义更准确，且调用方未使用该返回值，无影响
+    return (::icon_font_2 != nullptr);
 }
+
 void init_My_drawdata() {
-    ImGui::StyleColorsDark(); //白色
-    ImGui::My_Android_LoadSystemFont(25.0f); //(加载系统字体 安卓15完美适配)
-    M_Android_LoadFont(25.0f); //加载字体(还有图标)
-    ImGui::GetStyle().ScaleAllSizes(3.25f);
-    ::Aekun_image = graphics->LoadTextureFromMemory((void *)picture_ZhenAiKun_PNG_H, sizeof(picture_ZhenAiKun_PNG_H));
+    // ============================================================
+    // 修复核心 Bug：
+    //   重建窗口（过录制切换）时会重复调用本函数。
+    //   原实现中 StyleColorsDark / LoadSystemFont / M_Android_LoadFont /
+    //   ScaleAllSizes 全部放在此处 —— 会导致：
+    //     1) ScaleAllSizes(3.25f) 累积放大，UI 尺寸指数增长
+    //     2) 字体 atlas 重复注入 4 份字体，内存持续膨胀
+    //   使用静态标志分离"一次性样式/字体初始化"与"每次重建需重载的纹理"
+    // ============================================================
+    static bool style_initialized = false;
+    if (!style_initialized) {
+        ImGui::StyleColorsDark(); //白色
+        ImGui::My_Android_LoadSystemFont(25.0f); //(加载系统字体 安卓15完美适配)
+        M_Android_LoadFont(25.0f); //加载字体(还有图标)
+        ImGui::GetStyle().ScaleAllSizes(3.25f);
+        style_initialized = true;
+    }
+
+    if (::graphics != nullptr) {
+        ::Aekun_image = graphics->LoadTextureFromMemory((void *)picture_ZhenAiKun_PNG_H, sizeof(picture_ZhenAiKun_PNG_H));
+    }
 }
 
 
@@ -68,15 +87,26 @@ void screen_config() {
 }
 
 void drawBegin() {
-    if (::permeate_record_ini) {
+    // 修复：g_window 在第一次 Layout_tick_UI 之前为 NULL，此处增加判空
+    if (::permeate_record_ini && ::g_window != NULL) {
         LastCoordinate.Pos_x = ::g_window->Pos.x;
         LastCoordinate.Pos_y = ::g_window->Pos.y;
         LastCoordinate.Size_x = ::g_window->Size.x;
         LastCoordinate.Size_y = ::g_window->Size.y;
 
+        // 修复：原顺序为 Shutdown -> Destroy -> Create，若 Create 失败会导致
+        //       ::window 悬空为 nullptr，随后 Init_Render(nullptr) 崩溃。
+        //       改为先 Create 成功后再 Shutdown/Destroy 旧资源，保证原子性。
+        ANativeWindow *new_window = android::ANativeWindowCreator::Create(
+                "AImGui", native_window_screen_x, native_window_screen_y, permeate_record);
+        if (new_window == NULL) {
+            // 重建失败，保持旧窗口继续运行
+            ::permeate_record_ini = false;
+            return;
+        }
         graphics->Shutdown();
         android::ANativeWindowCreator::Destroy(::window);
-        ::window = android::ANativeWindowCreator::Create("AImGui", native_window_screen_x, native_window_screen_y, permeate_record);
+        ::window = new_window;
         graphics->Init_Render(::window, native_window_screen_x, native_window_screen_y);
         ::init_My_drawdata(); //初始化绘制数据
     } 
