@@ -18,203 +18,266 @@ extern "C" {
 
 #include "vulkan_wrapper.h"
 #include <dlfcn.h>
+#ifdef __cplusplus
+#include <mutex>
+#endif
+
+// ============================================================================
+// 内部状态（命名空间内，C 链接边界之外）
+//
+// 修复要点：
+//   1. 幂等：std::once_flag 保证 dlopen/dlsym 只执行一次；
+//      重入调用返回缓存结果，避免"过录制"切换反复初始化导致的
+//      libvulkan.so 引用计数泄漏。
+//   2. 句柄保存：g_vulkan_lib 保存 dlopen 句柄，便于将来统一释放/复用
+//      （当前不 dlclose，因为函数指针的生命周期与进程一致，
+//       关闭句柄会立即失效 → 后续调用必定 SIGSEGV）。
+//   3. 幂等 + 幂等结果缓存：g_vulkan_init_result 记录 1=成功 / -1=失败，
+//      g_vulkan_init_attempted 用于区分"尚未尝试"。
+// ============================================================================
+#ifdef __cplusplus
+namespace {
+    std::once_flag g_vulkan_init_once;
+    // 0 = 尚未尝试；1 = 成功；-1 = 失败
+    int g_vulkan_init_result = 0;
+    // 保存 dlopen 句柄（仅供诊断/将来统一管理，当前不作 dlclose）
+    void *g_vulkan_lib = nullptr;
+
+    // 加载"必须存在"的函数：Vulkan 1.0 核心 + KHR_surface/swapchain/android_surface。
+    // 若缺失，直接判定为 Vulkan 不可用（后续 VulkanGraphics 会 abort 并输出日志）。
+    #define VKW_LOAD_REQ(name)                                                   \
+        do {                                                                     \
+            name = reinterpret_cast<decltype(name)>(dlsym(libvulkan, #name));    \
+            if (!name) { g_vulkan_init_result = -1; return; }                    \
+        } while (0)
+
+    // 加载"可选"的函数：KHR_display 系列、平台扩展、DebugReport。
+    // 这些在 Android 上普遍缺失，判空会误伤，故仅赋值不校验。
+    #define VKW_LOAD(name)                                                       \
+        do {                                                                     \
+            name = reinterpret_cast<decltype(name)>(dlsym(libvulkan, #name));    \
+        } while (0)
+}
+#endif
 
 int InitVulkan(void) {
-    void* libvulkan = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);
-    if (!libvulkan)
-        return 0;
+    // 修复：使用 call_once 保证幂等 + 线程安全。
+    // 若 Vulkan 加载成功/失败已经发生过，二次调用立即返回缓存结果，
+    // 避免"过录制"切换窗口时重复 dlopen 导致 libvulkan.so 引用计数泄漏。
+    std::call_once(g_vulkan_init_once, [] {
+        void *libvulkan = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);
+        if (!libvulkan) {
+            g_vulkan_init_result = -1;
+            return;
+        }
+        g_vulkan_lib = libvulkan;
 
-    // Vulkan supported, set function addresses
-    vkCreateInstance = reinterpret_cast<PFN_vkCreateInstance>(dlsym(libvulkan, "vkCreateInstance"));
-    vkDestroyInstance = reinterpret_cast<PFN_vkDestroyInstance>(dlsym(libvulkan, "vkDestroyInstance"));
-    vkEnumeratePhysicalDevices = reinterpret_cast<PFN_vkEnumeratePhysicalDevices>(dlsym(libvulkan, "vkEnumeratePhysicalDevices"));
-    vkGetPhysicalDeviceFeatures = reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures>(dlsym(libvulkan, "vkGetPhysicalDeviceFeatures"));
-    vkGetPhysicalDeviceFormatProperties = reinterpret_cast<PFN_vkGetPhysicalDeviceFormatProperties>(dlsym(libvulkan, "vkGetPhysicalDeviceFormatProperties"));
-    vkGetPhysicalDeviceImageFormatProperties = reinterpret_cast<PFN_vkGetPhysicalDeviceImageFormatProperties>(dlsym(libvulkan, "vkGetPhysicalDeviceImageFormatProperties"));
-    vkGetPhysicalDeviceProperties = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties>(dlsym(libvulkan, "vkGetPhysicalDeviceProperties"));
-    vkGetPhysicalDeviceQueueFamilyProperties = reinterpret_cast<PFN_vkGetPhysicalDeviceQueueFamilyProperties>(dlsym(libvulkan, "vkGetPhysicalDeviceQueueFamilyProperties"));
-    vkGetPhysicalDeviceMemoryProperties = reinterpret_cast<PFN_vkGetPhysicalDeviceMemoryProperties>(dlsym(libvulkan, "vkGetPhysicalDeviceMemoryProperties"));
-    vkGetInstanceProcAddr = reinterpret_cast<PFN_vkGetInstanceProcAddr>(dlsym(libvulkan, "vkGetInstanceProcAddr"));
-    vkGetDeviceProcAddr = reinterpret_cast<PFN_vkGetDeviceProcAddr>(dlsym(libvulkan, "vkGetDeviceProcAddr"));
-    vkCreateDevice = reinterpret_cast<PFN_vkCreateDevice>(dlsym(libvulkan, "vkCreateDevice"));
-    vkDestroyDevice = reinterpret_cast<PFN_vkDestroyDevice>(dlsym(libvulkan, "vkDestroyDevice"));
-    vkEnumerateInstanceExtensionProperties = reinterpret_cast<PFN_vkEnumerateInstanceExtensionProperties>(dlsym(libvulkan, "vkEnumerateInstanceExtensionProperties"));
-    vkEnumerateDeviceExtensionProperties = reinterpret_cast<PFN_vkEnumerateDeviceExtensionProperties>(dlsym(libvulkan, "vkEnumerateDeviceExtensionProperties"));
-    vkEnumerateInstanceLayerProperties = reinterpret_cast<PFN_vkEnumerateInstanceLayerProperties>(dlsym(libvulkan, "vkEnumerateInstanceLayerProperties"));
-    vkEnumerateDeviceLayerProperties = reinterpret_cast<PFN_vkEnumerateDeviceLayerProperties>(dlsym(libvulkan, "vkEnumerateDeviceLayerProperties"));
-    vkGetDeviceQueue = reinterpret_cast<PFN_vkGetDeviceQueue>(dlsym(libvulkan, "vkGetDeviceQueue"));
-    vkQueueSubmit = reinterpret_cast<PFN_vkQueueSubmit>(dlsym(libvulkan, "vkQueueSubmit"));
-    vkQueueWaitIdle = reinterpret_cast<PFN_vkQueueWaitIdle>(dlsym(libvulkan, "vkQueueWaitIdle"));
-    vkDeviceWaitIdle = reinterpret_cast<PFN_vkDeviceWaitIdle>(dlsym(libvulkan, "vkDeviceWaitIdle"));
-    vkAllocateMemory = reinterpret_cast<PFN_vkAllocateMemory>(dlsym(libvulkan, "vkAllocateMemory"));
-    vkFreeMemory = reinterpret_cast<PFN_vkFreeMemory>(dlsym(libvulkan, "vkFreeMemory"));
-    vkMapMemory = reinterpret_cast<PFN_vkMapMemory>(dlsym(libvulkan, "vkMapMemory"));
-    vkUnmapMemory = reinterpret_cast<PFN_vkUnmapMemory>(dlsym(libvulkan, "vkUnmapMemory"));
-    vkFlushMappedMemoryRanges = reinterpret_cast<PFN_vkFlushMappedMemoryRanges>(dlsym(libvulkan, "vkFlushMappedMemoryRanges"));
-    vkInvalidateMappedMemoryRanges = reinterpret_cast<PFN_vkInvalidateMappedMemoryRanges>(dlsym(libvulkan, "vkInvalidateMappedMemoryRanges"));
-    vkGetDeviceMemoryCommitment = reinterpret_cast<PFN_vkGetDeviceMemoryCommitment>(dlsym(libvulkan, "vkGetDeviceMemoryCommitment"));
-    vkBindBufferMemory = reinterpret_cast<PFN_vkBindBufferMemory>(dlsym(libvulkan, "vkBindBufferMemory"));
-    vkBindImageMemory = reinterpret_cast<PFN_vkBindImageMemory>(dlsym(libvulkan, "vkBindImageMemory"));
-    vkGetBufferMemoryRequirements = reinterpret_cast<PFN_vkGetBufferMemoryRequirements>(dlsym(libvulkan, "vkGetBufferMemoryRequirements"));
-    vkGetImageMemoryRequirements = reinterpret_cast<PFN_vkGetImageMemoryRequirements>(dlsym(libvulkan, "vkGetImageMemoryRequirements"));
-    vkGetImageSparseMemoryRequirements = reinterpret_cast<PFN_vkGetImageSparseMemoryRequirements>(dlsym(libvulkan, "vkGetImageSparseMemoryRequirements"));
-    vkGetPhysicalDeviceSparseImageFormatProperties = reinterpret_cast<PFN_vkGetPhysicalDeviceSparseImageFormatProperties>(dlsym(libvulkan, "vkGetPhysicalDeviceSparseImageFormatProperties"));
-    vkQueueBindSparse = reinterpret_cast<PFN_vkQueueBindSparse>(dlsym(libvulkan, "vkQueueBindSparse"));
-    vkCreateFence = reinterpret_cast<PFN_vkCreateFence>(dlsym(libvulkan, "vkCreateFence"));
-    vkDestroyFence = reinterpret_cast<PFN_vkDestroyFence>(dlsym(libvulkan, "vkDestroyFence"));
-    vkResetFences = reinterpret_cast<PFN_vkResetFences>(dlsym(libvulkan, "vkResetFences"));
-    vkGetFenceStatus = reinterpret_cast<PFN_vkGetFenceStatus>(dlsym(libvulkan, "vkGetFenceStatus"));
-    vkWaitForFences = reinterpret_cast<PFN_vkWaitForFences>(dlsym(libvulkan, "vkWaitForFences"));
-    vkCreateSemaphore = reinterpret_cast<PFN_vkCreateSemaphore>(dlsym(libvulkan, "vkCreateSemaphore"));
-    vkDestroySemaphore = reinterpret_cast<PFN_vkDestroySemaphore>(dlsym(libvulkan, "vkDestroySemaphore"));
-    vkCreateEvent = reinterpret_cast<PFN_vkCreateEvent>(dlsym(libvulkan, "vkCreateEvent"));
-    vkDestroyEvent = reinterpret_cast<PFN_vkDestroyEvent>(dlsym(libvulkan, "vkDestroyEvent"));
-    vkGetEventStatus = reinterpret_cast<PFN_vkGetEventStatus>(dlsym(libvulkan, "vkGetEventStatus"));
-    vkSetEvent = reinterpret_cast<PFN_vkSetEvent>(dlsym(libvulkan, "vkSetEvent"));
-    vkResetEvent = reinterpret_cast<PFN_vkResetEvent>(dlsym(libvulkan, "vkResetEvent"));
-    vkCreateQueryPool = reinterpret_cast<PFN_vkCreateQueryPool>(dlsym(libvulkan, "vkCreateQueryPool"));
-    vkDestroyQueryPool = reinterpret_cast<PFN_vkDestroyQueryPool>(dlsym(libvulkan, "vkDestroyQueryPool"));
-    vkGetQueryPoolResults = reinterpret_cast<PFN_vkGetQueryPoolResults>(dlsym(libvulkan, "vkGetQueryPoolResults"));
-    vkCreateBuffer = reinterpret_cast<PFN_vkCreateBuffer>(dlsym(libvulkan, "vkCreateBuffer"));
-    vkDestroyBuffer = reinterpret_cast<PFN_vkDestroyBuffer>(dlsym(libvulkan, "vkDestroyBuffer"));
-    vkCreateBufferView = reinterpret_cast<PFN_vkCreateBufferView>(dlsym(libvulkan, "vkCreateBufferView"));
-    vkDestroyBufferView = reinterpret_cast<PFN_vkDestroyBufferView>(dlsym(libvulkan, "vkDestroyBufferView"));
-    vkCreateImage = reinterpret_cast<PFN_vkCreateImage>(dlsym(libvulkan, "vkCreateImage"));
-    vkDestroyImage = reinterpret_cast<PFN_vkDestroyImage>(dlsym(libvulkan, "vkDestroyImage"));
-    vkGetImageSubresourceLayout = reinterpret_cast<PFN_vkGetImageSubresourceLayout>(dlsym(libvulkan, "vkGetImageSubresourceLayout"));
-    vkCreateImageView = reinterpret_cast<PFN_vkCreateImageView>(dlsym(libvulkan, "vkCreateImageView"));
-    vkDestroyImageView = reinterpret_cast<PFN_vkDestroyImageView>(dlsym(libvulkan, "vkDestroyImageView"));
-    vkCreateShaderModule = reinterpret_cast<PFN_vkCreateShaderModule>(dlsym(libvulkan, "vkCreateShaderModule"));
-    vkDestroyShaderModule = reinterpret_cast<PFN_vkDestroyShaderModule>(dlsym(libvulkan, "vkDestroyShaderModule"));
-    vkCreatePipelineCache = reinterpret_cast<PFN_vkCreatePipelineCache>(dlsym(libvulkan, "vkCreatePipelineCache"));
-    vkDestroyPipelineCache = reinterpret_cast<PFN_vkDestroyPipelineCache>(dlsym(libvulkan, "vkDestroyPipelineCache"));
-    vkGetPipelineCacheData = reinterpret_cast<PFN_vkGetPipelineCacheData>(dlsym(libvulkan, "vkGetPipelineCacheData"));
-    vkMergePipelineCaches = reinterpret_cast<PFN_vkMergePipelineCaches>(dlsym(libvulkan, "vkMergePipelineCaches"));
-    vkCreateGraphicsPipelines = reinterpret_cast<PFN_vkCreateGraphicsPipelines>(dlsym(libvulkan, "vkCreateGraphicsPipelines"));
-    vkCreateComputePipelines = reinterpret_cast<PFN_vkCreateComputePipelines>(dlsym(libvulkan, "vkCreateComputePipelines"));
-    vkDestroyPipeline = reinterpret_cast<PFN_vkDestroyPipeline>(dlsym(libvulkan, "vkDestroyPipeline"));
-    vkCreatePipelineLayout = reinterpret_cast<PFN_vkCreatePipelineLayout>(dlsym(libvulkan, "vkCreatePipelineLayout"));
-    vkDestroyPipelineLayout = reinterpret_cast<PFN_vkDestroyPipelineLayout>(dlsym(libvulkan, "vkDestroyPipelineLayout"));
-    vkCreateSampler = reinterpret_cast<PFN_vkCreateSampler>(dlsym(libvulkan, "vkCreateSampler"));
-    vkDestroySampler = reinterpret_cast<PFN_vkDestroySampler>(dlsym(libvulkan, "vkDestroySampler"));
-    vkCreateDescriptorSetLayout = reinterpret_cast<PFN_vkCreateDescriptorSetLayout>(dlsym(libvulkan, "vkCreateDescriptorSetLayout"));
-    vkDestroyDescriptorSetLayout = reinterpret_cast<PFN_vkDestroyDescriptorSetLayout>(dlsym(libvulkan, "vkDestroyDescriptorSetLayout"));
-    vkCreateDescriptorPool = reinterpret_cast<PFN_vkCreateDescriptorPool>(dlsym(libvulkan, "vkCreateDescriptorPool"));
-    vkDestroyDescriptorPool = reinterpret_cast<PFN_vkDestroyDescriptorPool>(dlsym(libvulkan, "vkDestroyDescriptorPool"));
-    vkResetDescriptorPool = reinterpret_cast<PFN_vkResetDescriptorPool>(dlsym(libvulkan, "vkResetDescriptorPool"));
-    vkAllocateDescriptorSets = reinterpret_cast<PFN_vkAllocateDescriptorSets>(dlsym(libvulkan, "vkAllocateDescriptorSets"));
-    vkFreeDescriptorSets = reinterpret_cast<PFN_vkFreeDescriptorSets>(dlsym(libvulkan, "vkFreeDescriptorSets"));
-    vkUpdateDescriptorSets = reinterpret_cast<PFN_vkUpdateDescriptorSets>(dlsym(libvulkan, "vkUpdateDescriptorSets"));
-    vkCreateFramebuffer = reinterpret_cast<PFN_vkCreateFramebuffer>(dlsym(libvulkan, "vkCreateFramebuffer"));
-    vkDestroyFramebuffer = reinterpret_cast<PFN_vkDestroyFramebuffer>(dlsym(libvulkan, "vkDestroyFramebuffer"));
-    vkCreateRenderPass = reinterpret_cast<PFN_vkCreateRenderPass>(dlsym(libvulkan, "vkCreateRenderPass"));
-    vkDestroyRenderPass = reinterpret_cast<PFN_vkDestroyRenderPass>(dlsym(libvulkan, "vkDestroyRenderPass"));
-    vkGetRenderAreaGranularity = reinterpret_cast<PFN_vkGetRenderAreaGranularity>(dlsym(libvulkan, "vkGetRenderAreaGranularity"));
-    vkCreateCommandPool = reinterpret_cast<PFN_vkCreateCommandPool>(dlsym(libvulkan, "vkCreateCommandPool"));
-    vkDestroyCommandPool = reinterpret_cast<PFN_vkDestroyCommandPool>(dlsym(libvulkan, "vkDestroyCommandPool"));
-    vkResetCommandPool = reinterpret_cast<PFN_vkResetCommandPool>(dlsym(libvulkan, "vkResetCommandPool"));
-    vkAllocateCommandBuffers = reinterpret_cast<PFN_vkAllocateCommandBuffers>(dlsym(libvulkan, "vkAllocateCommandBuffers"));
-    vkFreeCommandBuffers = reinterpret_cast<PFN_vkFreeCommandBuffers>(dlsym(libvulkan, "vkFreeCommandBuffers"));
-    vkBeginCommandBuffer = reinterpret_cast<PFN_vkBeginCommandBuffer>(dlsym(libvulkan, "vkBeginCommandBuffer"));
-    vkEndCommandBuffer = reinterpret_cast<PFN_vkEndCommandBuffer>(dlsym(libvulkan, "vkEndCommandBuffer"));
-    vkResetCommandBuffer = reinterpret_cast<PFN_vkResetCommandBuffer>(dlsym(libvulkan, "vkResetCommandBuffer"));
-    vkCmdBindPipeline = reinterpret_cast<PFN_vkCmdBindPipeline>(dlsym(libvulkan, "vkCmdBindPipeline"));
-    vkCmdSetViewport = reinterpret_cast<PFN_vkCmdSetViewport>(dlsym(libvulkan, "vkCmdSetViewport"));
-    vkCmdSetScissor = reinterpret_cast<PFN_vkCmdSetScissor>(dlsym(libvulkan, "vkCmdSetScissor"));
-    vkCmdSetLineWidth = reinterpret_cast<PFN_vkCmdSetLineWidth>(dlsym(libvulkan, "vkCmdSetLineWidth"));
-    vkCmdSetDepthBias = reinterpret_cast<PFN_vkCmdSetDepthBias>(dlsym(libvulkan, "vkCmdSetDepthBias"));
-    vkCmdSetBlendConstants = reinterpret_cast<PFN_vkCmdSetBlendConstants>(dlsym(libvulkan, "vkCmdSetBlendConstants"));
-    vkCmdSetDepthBounds = reinterpret_cast<PFN_vkCmdSetDepthBounds>(dlsym(libvulkan, "vkCmdSetDepthBounds"));
-    vkCmdSetStencilCompareMask = reinterpret_cast<PFN_vkCmdSetStencilCompareMask>(dlsym(libvulkan, "vkCmdSetStencilCompareMask"));
-    vkCmdSetStencilWriteMask = reinterpret_cast<PFN_vkCmdSetStencilWriteMask>(dlsym(libvulkan, "vkCmdSetStencilWriteMask"));
-    vkCmdSetStencilReference = reinterpret_cast<PFN_vkCmdSetStencilReference>(dlsym(libvulkan, "vkCmdSetStencilReference"));
-    vkCmdBindDescriptorSets = reinterpret_cast<PFN_vkCmdBindDescriptorSets>(dlsym(libvulkan, "vkCmdBindDescriptorSets"));
-    vkCmdBindIndexBuffer = reinterpret_cast<PFN_vkCmdBindIndexBuffer>(dlsym(libvulkan, "vkCmdBindIndexBuffer"));
-    vkCmdBindVertexBuffers = reinterpret_cast<PFN_vkCmdBindVertexBuffers>(dlsym(libvulkan, "vkCmdBindVertexBuffers"));
-    vkCmdDraw = reinterpret_cast<PFN_vkCmdDraw>(dlsym(libvulkan, "vkCmdDraw"));
-    vkCmdDrawIndexed = reinterpret_cast<PFN_vkCmdDrawIndexed>(dlsym(libvulkan, "vkCmdDrawIndexed"));
-    vkCmdDrawIndirect = reinterpret_cast<PFN_vkCmdDrawIndirect>(dlsym(libvulkan, "vkCmdDrawIndirect"));
-    vkCmdDrawIndexedIndirect = reinterpret_cast<PFN_vkCmdDrawIndexedIndirect>(dlsym(libvulkan, "vkCmdDrawIndexedIndirect"));
-    vkCmdDispatch = reinterpret_cast<PFN_vkCmdDispatch>(dlsym(libvulkan, "vkCmdDispatch"));
-    vkCmdDispatchIndirect = reinterpret_cast<PFN_vkCmdDispatchIndirect>(dlsym(libvulkan, "vkCmdDispatchIndirect"));
-    vkCmdCopyBuffer = reinterpret_cast<PFN_vkCmdCopyBuffer>(dlsym(libvulkan, "vkCmdCopyBuffer"));
-    vkCmdCopyImage = reinterpret_cast<PFN_vkCmdCopyImage>(dlsym(libvulkan, "vkCmdCopyImage"));
-    vkCmdBlitImage = reinterpret_cast<PFN_vkCmdBlitImage>(dlsym(libvulkan, "vkCmdBlitImage"));
-    vkCmdCopyBufferToImage = reinterpret_cast<PFN_vkCmdCopyBufferToImage>(dlsym(libvulkan, "vkCmdCopyBufferToImage"));
-    vkCmdCopyImageToBuffer = reinterpret_cast<PFN_vkCmdCopyImageToBuffer>(dlsym(libvulkan, "vkCmdCopyImageToBuffer"));
-    vkCmdUpdateBuffer = reinterpret_cast<PFN_vkCmdUpdateBuffer>(dlsym(libvulkan, "vkCmdUpdateBuffer"));
-    vkCmdFillBuffer = reinterpret_cast<PFN_vkCmdFillBuffer>(dlsym(libvulkan, "vkCmdFillBuffer"));
-    vkCmdClearColorImage = reinterpret_cast<PFN_vkCmdClearColorImage>(dlsym(libvulkan, "vkCmdClearColorImage"));
-    vkCmdClearDepthStencilImage = reinterpret_cast<PFN_vkCmdClearDepthStencilImage>(dlsym(libvulkan, "vkCmdClearDepthStencilImage"));
-    vkCmdClearAttachments = reinterpret_cast<PFN_vkCmdClearAttachments>(dlsym(libvulkan, "vkCmdClearAttachments"));
-    vkCmdResolveImage = reinterpret_cast<PFN_vkCmdResolveImage>(dlsym(libvulkan, "vkCmdResolveImage"));
-    vkCmdSetEvent = reinterpret_cast<PFN_vkCmdSetEvent>(dlsym(libvulkan, "vkCmdSetEvent"));
-    vkCmdResetEvent = reinterpret_cast<PFN_vkCmdResetEvent>(dlsym(libvulkan, "vkCmdResetEvent"));
-    vkCmdWaitEvents = reinterpret_cast<PFN_vkCmdWaitEvents>(dlsym(libvulkan, "vkCmdWaitEvents"));
-    vkCmdPipelineBarrier = reinterpret_cast<PFN_vkCmdPipelineBarrier>(dlsym(libvulkan, "vkCmdPipelineBarrier"));
-    vkCmdBeginQuery = reinterpret_cast<PFN_vkCmdBeginQuery>(dlsym(libvulkan, "vkCmdBeginQuery"));
-    vkCmdEndQuery = reinterpret_cast<PFN_vkCmdEndQuery>(dlsym(libvulkan, "vkCmdEndQuery"));
-    vkCmdResetQueryPool = reinterpret_cast<PFN_vkCmdResetQueryPool>(dlsym(libvulkan, "vkCmdResetQueryPool"));
-    vkCmdWriteTimestamp = reinterpret_cast<PFN_vkCmdWriteTimestamp>(dlsym(libvulkan, "vkCmdWriteTimestamp"));
-    vkCmdCopyQueryPoolResults = reinterpret_cast<PFN_vkCmdCopyQueryPoolResults>(dlsym(libvulkan, "vkCmdCopyQueryPoolResults"));
-    vkCmdPushConstants = reinterpret_cast<PFN_vkCmdPushConstants>(dlsym(libvulkan, "vkCmdPushConstants"));
-    vkCmdBeginRenderPass = reinterpret_cast<PFN_vkCmdBeginRenderPass>(dlsym(libvulkan, "vkCmdBeginRenderPass"));
-    vkCmdNextSubpass = reinterpret_cast<PFN_vkCmdNextSubpass>(dlsym(libvulkan, "vkCmdNextSubpass"));
-    vkCmdEndRenderPass = reinterpret_cast<PFN_vkCmdEndRenderPass>(dlsym(libvulkan, "vkCmdEndRenderPass"));
-    vkCmdExecuteCommands = reinterpret_cast<PFN_vkCmdExecuteCommands>(dlsym(libvulkan, "vkCmdExecuteCommands"));
-    vkDestroySurfaceKHR = reinterpret_cast<PFN_vkDestroySurfaceKHR>(dlsym(libvulkan, "vkDestroySurfaceKHR"));
-    vkGetPhysicalDeviceSurfaceSupportKHR = reinterpret_cast<PFN_vkGetPhysicalDeviceSurfaceSupportKHR>(dlsym(libvulkan, "vkGetPhysicalDeviceSurfaceSupportKHR"));
-    vkGetPhysicalDeviceSurfaceCapabilitiesKHR = reinterpret_cast<PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR>(dlsym(libvulkan, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR"));
-    vkGetPhysicalDeviceSurfaceFormatsKHR = reinterpret_cast<PFN_vkGetPhysicalDeviceSurfaceFormatsKHR>(dlsym(libvulkan, "vkGetPhysicalDeviceSurfaceFormatsKHR"));
-    vkGetPhysicalDeviceSurfacePresentModesKHR = reinterpret_cast<PFN_vkGetPhysicalDeviceSurfacePresentModesKHR>(dlsym(libvulkan, "vkGetPhysicalDeviceSurfacePresentModesKHR"));
-    vkCreateSwapchainKHR = reinterpret_cast<PFN_vkCreateSwapchainKHR>(dlsym(libvulkan, "vkCreateSwapchainKHR"));
-    vkDestroySwapchainKHR = reinterpret_cast<PFN_vkDestroySwapchainKHR>(dlsym(libvulkan, "vkDestroySwapchainKHR"));
-    vkGetSwapchainImagesKHR = reinterpret_cast<PFN_vkGetSwapchainImagesKHR>(dlsym(libvulkan, "vkGetSwapchainImagesKHR"));
-    vkAcquireNextImageKHR = reinterpret_cast<PFN_vkAcquireNextImageKHR>(dlsym(libvulkan, "vkAcquireNextImageKHR"));
-    vkQueuePresentKHR = reinterpret_cast<PFN_vkQueuePresentKHR>(dlsym(libvulkan, "vkQueuePresentKHR"));
-    vkGetPhysicalDeviceDisplayPropertiesKHR = reinterpret_cast<PFN_vkGetPhysicalDeviceDisplayPropertiesKHR>(dlsym(libvulkan, "vkGetPhysicalDeviceDisplayPropertiesKHR"));
-    vkGetPhysicalDeviceDisplayPlanePropertiesKHR = reinterpret_cast<PFN_vkGetPhysicalDeviceDisplayPlanePropertiesKHR>(dlsym(libvulkan, "vkGetPhysicalDeviceDisplayPlanePropertiesKHR"));
-    vkGetDisplayPlaneSupportedDisplaysKHR = reinterpret_cast<PFN_vkGetDisplayPlaneSupportedDisplaysKHR>(dlsym(libvulkan, "vkGetDisplayPlaneSupportedDisplaysKHR"));
-    vkGetDisplayModePropertiesKHR = reinterpret_cast<PFN_vkGetDisplayModePropertiesKHR>(dlsym(libvulkan, "vkGetDisplayModePropertiesKHR"));
-    vkCreateDisplayModeKHR = reinterpret_cast<PFN_vkCreateDisplayModeKHR>(dlsym(libvulkan, "vkCreateDisplayModeKHR"));
-    vkGetDisplayPlaneCapabilitiesKHR = reinterpret_cast<PFN_vkGetDisplayPlaneCapabilitiesKHR>(dlsym(libvulkan, "vkGetDisplayPlaneCapabilitiesKHR"));
-    vkCreateDisplayPlaneSurfaceKHR = reinterpret_cast<PFN_vkCreateDisplayPlaneSurfaceKHR>(dlsym(libvulkan, "vkCreateDisplayPlaneSurfaceKHR"));
-    vkCreateSharedSwapchainsKHR = reinterpret_cast<PFN_vkCreateSharedSwapchainsKHR>(dlsym(libvulkan, "vkCreateSharedSwapchainsKHR"));
+        // ---------------- Vulkan 1.0 核心（必须） ----------------
+        VKW_LOAD_REQ(vkCreateInstance);
+        VKW_LOAD_REQ(vkDestroyInstance);
+        VKW_LOAD_REQ(vkEnumeratePhysicalDevices);
+        VKW_LOAD_REQ(vkGetPhysicalDeviceFeatures);
+        VKW_LOAD_REQ(vkGetPhysicalDeviceFormatProperties);
+        VKW_LOAD_REQ(vkGetPhysicalDeviceImageFormatProperties);
+        VKW_LOAD_REQ(vkGetPhysicalDeviceProperties);
+        VKW_LOAD_REQ(vkGetPhysicalDeviceQueueFamilyProperties);
+        VKW_LOAD_REQ(vkGetPhysicalDeviceMemoryProperties);
+        VKW_LOAD_REQ(vkGetInstanceProcAddr);
+        VKW_LOAD_REQ(vkGetDeviceProcAddr);
+        VKW_LOAD_REQ(vkCreateDevice);
+        VKW_LOAD_REQ(vkDestroyDevice);
+        VKW_LOAD_REQ(vkEnumerateInstanceExtensionProperties);
+        VKW_LOAD_REQ(vkEnumerateDeviceExtensionProperties);
+        VKW_LOAD_REQ(vkEnumerateInstanceLayerProperties);
+        VKW_LOAD_REQ(vkEnumerateDeviceLayerProperties);
+        VKW_LOAD_REQ(vkGetDeviceQueue);
+        VKW_LOAD_REQ(vkQueueSubmit);
+        VKW_LOAD_REQ(vkQueueWaitIdle);
+        VKW_LOAD_REQ(vkDeviceWaitIdle);
+        VKW_LOAD_REQ(vkAllocateMemory);
+        VKW_LOAD_REQ(vkFreeMemory);
+        VKW_LOAD_REQ(vkMapMemory);
+        VKW_LOAD_REQ(vkUnmapMemory);
+        VKW_LOAD_REQ(vkFlushMappedMemoryRanges);
+        VKW_LOAD_REQ(vkInvalidateMappedMemoryRanges);
+        VKW_LOAD_REQ(vkGetDeviceMemoryCommitment);
+        VKW_LOAD_REQ(vkBindBufferMemory);
+        VKW_LOAD_REQ(vkBindImageMemory);
+        VKW_LOAD_REQ(vkGetBufferMemoryRequirements);
+        VKW_LOAD_REQ(vkGetImageMemoryRequirements);
+        VKW_LOAD_REQ(vkGetImageSparseMemoryRequirements);
+        VKW_LOAD_REQ(vkGetPhysicalDeviceSparseImageFormatProperties);
+        VKW_LOAD_REQ(vkQueueBindSparse);
+        VKW_LOAD_REQ(vkCreateFence);
+        VKW_LOAD_REQ(vkDestroyFence);
+        VKW_LOAD_REQ(vkResetFences);
+        VKW_LOAD_REQ(vkGetFenceStatus);
+        VKW_LOAD_REQ(vkWaitForFences);
+        VKW_LOAD_REQ(vkCreateSemaphore);
+        VKW_LOAD_REQ(vkDestroySemaphore);
+        VKW_LOAD_REQ(vkCreateEvent);
+        VKW_LOAD_REQ(vkDestroyEvent);
+        VKW_LOAD_REQ(vkGetEventStatus);
+        VKW_LOAD_REQ(vkSetEvent);
+        VKW_LOAD_REQ(vkResetEvent);
+        VKW_LOAD_REQ(vkCreateQueryPool);
+        VKW_LOAD_REQ(vkDestroyQueryPool);
+        VKW_LOAD_REQ(vkGetQueryPoolResults);
+        VKW_LOAD_REQ(vkCreateBuffer);
+        VKW_LOAD_REQ(vkDestroyBuffer);
+        VKW_LOAD_REQ(vkCreateBufferView);
+        VKW_LOAD_REQ(vkDestroyBufferView);
+        VKW_LOAD_REQ(vkCreateImage);
+        VKW_LOAD_REQ(vkDestroyImage);
+        VKW_LOAD_REQ(vkGetImageSubresourceLayout);
+        VKW_LOAD_REQ(vkCreateImageView);
+        VKW_LOAD_REQ(vkDestroyImageView);
+        VKW_LOAD_REQ(vkCreateShaderModule);
+        VKW_LOAD_REQ(vkDestroyShaderModule);
+        VKW_LOAD_REQ(vkCreatePipelineCache);
+        VKW_LOAD_REQ(vkDestroyPipelineCache);
+        VKW_LOAD_REQ(vkGetPipelineCacheData);
+        VKW_LOAD_REQ(vkMergePipelineCaches);
+        VKW_LOAD_REQ(vkCreateGraphicsPipelines);
+        VKW_LOAD_REQ(vkCreateComputePipelines);
+        VKW_LOAD_REQ(vkDestroyPipeline);
+        VKW_LOAD_REQ(vkCreatePipelineLayout);
+        VKW_LOAD_REQ(vkDestroyPipelineLayout);
+        VKW_LOAD_REQ(vkCreateSampler);
+        VKW_LOAD_REQ(vkDestroySampler);
+        VKW_LOAD_REQ(vkCreateDescriptorSetLayout);
+        VKW_LOAD_REQ(vkDestroyDescriptorSetLayout);
+        VKW_LOAD_REQ(vkCreateDescriptorPool);
+        VKW_LOAD_REQ(vkDestroyDescriptorPool);
+        VKW_LOAD_REQ(vkResetDescriptorPool);
+        VKW_LOAD_REQ(vkAllocateDescriptorSets);
+        VKW_LOAD_REQ(vkFreeDescriptorSets);
+        VKW_LOAD_REQ(vkUpdateDescriptorSets);
+        VKW_LOAD_REQ(vkCreateFramebuffer);
+        VKW_LOAD_REQ(vkDestroyFramebuffer);
+        VKW_LOAD_REQ(vkCreateRenderPass);
+        VKW_LOAD_REQ(vkDestroyRenderPass);
+        VKW_LOAD_REQ(vkGetRenderAreaGranularity);
+        VKW_LOAD_REQ(vkCreateCommandPool);
+        VKW_LOAD_REQ(vkDestroyCommandPool);
+        VKW_LOAD_REQ(vkResetCommandPool);
+        VKW_LOAD_REQ(vkAllocateCommandBuffers);
+        VKW_LOAD_REQ(vkFreeCommandBuffers);
+        VKW_LOAD_REQ(vkBeginCommandBuffer);
+        VKW_LOAD_REQ(vkEndCommandBuffer);
+        VKW_LOAD_REQ(vkResetCommandBuffer);
+        VKW_LOAD_REQ(vkCmdBindPipeline);
+        VKW_LOAD_REQ(vkCmdSetViewport);
+        VKW_LOAD_REQ(vkCmdSetScissor);
+        VKW_LOAD_REQ(vkCmdSetLineWidth);
+        VKW_LOAD_REQ(vkCmdSetDepthBias);
+        VKW_LOAD_REQ(vkCmdSetBlendConstants);
+        VKW_LOAD_REQ(vkCmdSetDepthBounds);
+        VKW_LOAD_REQ(vkCmdSetStencilCompareMask);
+        VKW_LOAD_REQ(vkCmdSetStencilWriteMask);
+        VKW_LOAD_REQ(vkCmdSetStencilReference);
+        VKW_LOAD_REQ(vkCmdBindDescriptorSets);
+        VKW_LOAD_REQ(vkCmdBindIndexBuffer);
+        VKW_LOAD_REQ(vkCmdBindVertexBuffers);
+        VKW_LOAD_REQ(vkCmdDraw);
+        VKW_LOAD_REQ(vkCmdDrawIndexed);
+        VKW_LOAD_REQ(vkCmdDrawIndirect);
+        VKW_LOAD_REQ(vkCmdDrawIndexedIndirect);
+        VKW_LOAD_REQ(vkCmdDispatch);
+        VKW_LOAD_REQ(vkCmdDispatchIndirect);
+        VKW_LOAD_REQ(vkCmdCopyBuffer);
+        VKW_LOAD_REQ(vkCmdCopyImage);
+        VKW_LOAD_REQ(vkCmdBlitImage);
+        VKW_LOAD_REQ(vkCmdCopyBufferToImage);
+        VKW_LOAD_REQ(vkCmdCopyImageToBuffer);
+        VKW_LOAD_REQ(vkCmdUpdateBuffer);
+        VKW_LOAD_REQ(vkCmdFillBuffer);
+        VKW_LOAD_REQ(vkCmdClearColorImage);
+        VKW_LOAD_REQ(vkCmdClearDepthStencilImage);
+        VKW_LOAD_REQ(vkCmdClearAttachments);
+        VKW_LOAD_REQ(vkCmdResolveImage);
+        VKW_LOAD_REQ(vkCmdSetEvent);
+        VKW_LOAD_REQ(vkCmdResetEvent);
+        VKW_LOAD_REQ(vkCmdWaitEvents);
+        VKW_LOAD_REQ(vkCmdPipelineBarrier);
+        VKW_LOAD_REQ(vkCmdBeginQuery);
+        VKW_LOAD_REQ(vkCmdEndQuery);
+        VKW_LOAD_REQ(vkCmdResetQueryPool);
+        VKW_LOAD_REQ(vkCmdWriteTimestamp);
+        VKW_LOAD_REQ(vkCmdCopyQueryPoolResults);
+        VKW_LOAD_REQ(vkCmdPushConstants);
+        VKW_LOAD_REQ(vkCmdBeginRenderPass);
+        VKW_LOAD_REQ(vkCmdNextSubpass);
+        VKW_LOAD_REQ(vkCmdEndRenderPass);
+        VKW_LOAD_REQ(vkCmdExecuteCommands);
+
+        // ---------------- VK_KHR_surface（Android 必须） ----------------
+        VKW_LOAD_REQ(vkDestroySurfaceKHR);
+        VKW_LOAD_REQ(vkGetPhysicalDeviceSurfaceSupportKHR);
+        VKW_LOAD_REQ(vkGetPhysicalDeviceSurfaceCapabilitiesKHR);
+        VKW_LOAD_REQ(vkGetPhysicalDeviceSurfaceFormatsKHR);
+        VKW_LOAD_REQ(vkGetPhysicalDeviceSurfacePresentModesKHR);
+
+        // ---------------- VK_KHR_swapchain（Android 必须） ----------------
+        VKW_LOAD_REQ(vkCreateSwapchainKHR);
+        VKW_LOAD_REQ(vkDestroySwapchainKHR);
+        VKW_LOAD_REQ(vkGetSwapchainImagesKHR);
+        VKW_LOAD_REQ(vkAcquireNextImageKHR);
+        VKW_LOAD_REQ(vkQueuePresentKHR);
+
+        // ---------------- VK_KHR_display（Android 普遍缺失，容忍为空） ----------------
+        VKW_LOAD(vkGetPhysicalDeviceDisplayPropertiesKHR);
+        VKW_LOAD(vkGetPhysicalDeviceDisplayPlanePropertiesKHR);
+        VKW_LOAD(vkGetDisplayPlaneSupportedDisplaysKHR);
+        VKW_LOAD(vkGetDisplayModePropertiesKHR);
+        VKW_LOAD(vkCreateDisplayModeKHR);
+        VKW_LOAD(vkGetDisplayPlaneCapabilitiesKHR);
+        VKW_LOAD(vkCreateDisplayPlaneSurfaceKHR);
+
+        // ---------------- KHR_swapchain 附加 ----------------
+        VKW_LOAD_REQ(vkCreateSharedSwapchainsKHR);
 
 #ifdef VK_USE_PLATFORM_XLIB_KHR
-    vkCreateXlibSurfaceKHR = reinterpret_cast<PFN_vkCreateXlibSurfaceKHR>(dlsym(libvulkan, "vkCreateXlibSurfaceKHR"));
-    vkGetPhysicalDeviceXlibPresentationSupportKHR = reinterpret_cast<PFN_vkGetPhysicalDeviceXlibPresentationSupportKHR>(dlsym(libvulkan, "vkGetPhysicalDeviceXlibPresentationSupportKHR"));
+        VKW_LOAD(vkCreateXlibSurfaceKHR);
+        VKW_LOAD(vkGetPhysicalDeviceXlibPresentationSupportKHR);
 #endif
 
 #ifdef VK_USE_PLATFORM_XCB_KHR
-    vkCreateXcbSurfaceKHR = reinterpret_cast<PFN_vkCreateXcbSurfaceKHR>(dlsym(libvulkan, "vkCreateXcbSurfaceKHR"));
-    vkGetPhysicalDeviceXcbPresentationSupportKHR = reinterpret_cast<PFN_vkGetPhysicalDeviceXcbPresentationSupportKHR>(dlsym(libvulkan, "vkGetPhysicalDeviceXcbPresentationSupportKHR"));
+        VKW_LOAD(vkCreateXcbSurfaceKHR);
+        VKW_LOAD(vkGetPhysicalDeviceXcbPresentationSupportKHR);
 #endif
 
 #ifdef VK_USE_PLATFORM_WAYLAND_KHR
-    vkCreateWaylandSurfaceKHR = reinterpret_cast<PFN_vkCreateWaylandSurfaceKHR>(dlsym(libvulkan, "vkCreateWaylandSurfaceKHR"));
-    vkGetPhysicalDeviceWaylandPresentationSupportKHR = reinterpret_cast<PFN_vkGetPhysicalDeviceWaylandPresentationSupportKHR>(dlsym(libvulkan, "vkGetPhysicalDeviceWaylandPresentationSupportKHR"));
+        VKW_LOAD(vkCreateWaylandSurfaceKHR);
+        VKW_LOAD(vkGetPhysicalDeviceWaylandPresentationSupportKHR);
 #endif
 
 #ifdef VK_USE_PLATFORM_MIR_KHR
-    vkCreateMirSurfaceKHR = reinterpret_cast<PFN_vkCreateMirSurfaceKHR>(dlsym(libvulkan, "vkCreateMirSurfaceKHR"));
-    vkGetPhysicalDeviceMirPresentationSupportKHR = reinterpret_cast<PFN_vkGetPhysicalDeviceMirPresentationSupportKHR>(dlsym(libvulkan, "vkGetPhysicalDeviceMirPresentationSupportKHR"));
+        VKW_LOAD(vkCreateMirSurfaceKHR);
+        VKW_LOAD(vkGetPhysicalDeviceMirPresentationSupportKHR);
 #endif
 
 #ifdef VK_USE_PLATFORM_ANDROID_KHR
-    vkCreateAndroidSurfaceKHR = reinterpret_cast<PFN_vkCreateAndroidSurfaceKHR>(dlsym(libvulkan, "vkCreateAndroidSurfaceKHR"));
+        // 修复：Android 上 VK_KHR_android_surface 必须存在，加入 REQUIRED
+        VKW_LOAD_REQ(vkCreateAndroidSurfaceKHR);
 #endif
 
 #ifdef VK_USE_PLATFORM_WIN32_KHR
-    vkCreateWin32SurfaceKHR = reinterpret_cast<PFN_vkCreateWin32SurfaceKHR>(dlsym(libvulkan, "vkCreateWin32SurfaceKHR"));
-    vkGetPhysicalDeviceWin32PresentationSupportKHR = reinterpret_cast<PFN_vkGetPhysicalDeviceWin32PresentationSupportKHR>(dlsym(libvulkan, "vkGetPhysicalDeviceWin32PresentationSupportKHR"));
+        VKW_LOAD(vkCreateWin32SurfaceKHR);
+        VKW_LOAD(vkGetPhysicalDeviceWin32PresentationSupportKHR);
 #endif
+
 #ifdef USE_DEBUG_EXTENTIONS
-    vkCreateDebugReportCallbackEXT = reinterpret_cast<PFN_vkCreateDebugReportCallbackEXT>(dlsym(libvulkan, "vkCreateDebugReportCallbackEXT"));
-    vkDestroyDebugReportCallbackEXT = reinterpret_cast<PFN_vkDestroyDebugReportCallbackEXT>(dlsym(libvulkan, "vkDestroyDebugReportCallbackEXT"));
-    vkDebugReportMessageEXT = reinterpret_cast<PFN_vkDebugReportMessageEXT>(dlsym(libvulkan, "vkDebugReportMessageEXT"));
+        VKW_LOAD(vkCreateDebugReportCallbackEXT);
+        VKW_LOAD(vkDestroyDebugReportCallbackEXT);
+        VKW_LOAD(vkDebugReportMessageEXT);
 #endif
-    return 1;
+
+        g_vulkan_init_result = 1;
+    });
+
+    // 保持原有返回语义：0 = 无 Vulkan 支持；1 = 有 Vulkan 支持
+    return g_vulkan_init_result > 0 ? 1 : 0;
 }
 
 // No Vulkan support, do not set function addresses
