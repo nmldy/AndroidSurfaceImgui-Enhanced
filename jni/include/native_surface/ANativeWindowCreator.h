@@ -951,7 +951,7 @@ namespace android {
                 int32_t bottom;
             } currentLayerStackRect;
 
-            static DumpDisplayInfo MakeFromRawDumpInfo(const std::string_view &uniqueId, const std::string_view ¤tLayerStack, const std::string_view ¤tLayerStackRect, const std::string_view &orientation = "", const std::string_view &type = "")
+            static DumpDisplayInfo MakeFromRawDumpInfo(const std::string_view & uniqueId, const std::string_view & currentLayerStack, const std::string_view & currentLayerStackRect, const std::string_view & orientation = "", const std::string_view & type = "")
             {
                 DumpDisplayInfo result{};
 
