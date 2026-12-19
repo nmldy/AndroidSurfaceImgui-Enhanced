@@ -951,26 +951,76 @@ namespace android {
                 int32_t bottom;
             } currentLayerStackRect;
 
-            static DumpDisplayInfo MakeFromRawDumpInfo(const std::string_view &uniqueId, const std::string_view &currentLayerStack, const std::string_view &currentLayerStackRect, const std::string_view &orientation = "", const std::string_view &type = "")
+            static DumpDisplayInfo MakeFromRawDumpInfo(const std::string_view &uniqueId, const std::string_view ¤tLayerStack, const std::string_view ¤tLayerStackRect, const std::string_view &orientation = "", const std::string_view &type = "")
             {
-                DumpDisplayInfo result;
+                DumpDisplayInfo result{};
+
+                // 修复（P0 段错误）：所有数值转换统一走安全解析。
+                //   - std::stoi/std::stoul 对空串、非数字串会抛 invalid_argument，
+                //     对超范围数字会抛 out_of_range；异常若从 native 线程逃逸会 terminate。
+                //   - 这里捕获所有异常，失败时返回 fallback，绝不向外抛。
+                auto parseInt = [](const std::string_view &text, int32_t fallback = 0) -> int32_t {
+                    if (text.empty())
+                        return fallback;
+                    try {
+                        std::string s{text.begin(), text.end()};
+                        std::size_t consumed = 0;
+                        int value = std::stoi(s, &consumed);
+                        return consumed > 0 ? value : fallback;
+                    } catch (...) {
+                        return fallback;
+                    }
+                };
 
                 result.uniqueId = std::string{uniqueId.begin(), uniqueId.end()};
-                result.currentLayerStack = static_cast<uint32_t>(std::stoul(std::string{currentLayerStack.begin(), currentLayerStack.end()}));
-                result.orientation = orientation.empty() ? 0 : std::stoi(std::string{orientation.begin(), orientation.end()});
-                result.type = std::string{type.begin(), type.end()};  // 设置 type 字段
+                result.type = std::string{type.begin(), type.end()};
+                result.currentLayerStack = static_cast<uint32_t>(parseInt(currentLayerStack, -1));
+                result.orientation = parseInt(orientation, 0);
 
-                auto leftPos = currentLayerStackRect.find("(") + 1;
-                auto topPos = currentLayerStackRect.find(", ", leftPos);
-                auto rightPos = currentLayerStackRect.find(" - ", topPos + 2);
-                auto bottomPos = currentLayerStackRect.find(", ", rightPos + 3);
-                auto endPos = currentLayerStackRect.find(")", bottomPos + 2);
+                // 修复（P0 段错误，核心）：
+                //   原实现把 string_view::find() 的返回值（找不到时为 npos == SIZE_MAX）
+                //   直接用于 `begin() + pos` 的迭代器运算，再据此构造 std::string。
+                //   一旦 dumpsys display 的输出格式与预期不符（Android 大版本差异、
+                //   厂商定制 ROM、多屏/折叠屏字段变化导致括号或分隔符缺失/顺序错乱），
+                //   pos == npos 会造成严重越界读取（SIGSEGV），且 first > last 时
+                //   构造 string 属于未定义行为。
+                //   改为从矩形字符串中按顺序提取前 4 个整数（格式形如
+                //   "(left, top) - (right, bottom)"），语义与原实现完全一致，
+                //   但全程用 substr + 边界判断，任何畸形输入都不会越界或抛异常。
+                int32_t rectValues[4] = {0, 0, 0, 0};
+                int count = 0;
+                const std::size_t size = currentLayerStackRect.size();
+                std::size_t i = 0;
+                while (i < size && count < 4) {
+                    // 跳过所有既不是数字也不是负号的分隔字符
+                    while (i < size && currentLayerStackRect[i] != '-' &&
+                           !(currentLayerStackRect[i] >= '0' && currentLayerStackRect[i] <= '9')) {
+                        ++i;
+                    }
+                    if (i >= size)
+                        break;
 
-                // Don't check it, even though it might cause a crash.
-                result.currentLayerStackRect.left = std::stoi(std::string{currentLayerStackRect.begin() + leftPos, currentLayerStackRect.begin() + topPos});
-                result.currentLayerStackRect.top = std::stoi(std::string{currentLayerStackRect.begin() + topPos + 2, currentLayerStackRect.begin() + rightPos});
-                result.currentLayerStackRect.right = std::stoi(std::string{currentLayerStackRect.begin() + rightPos + 3, currentLayerStackRect.begin() + bottomPos});
-                result.currentLayerStackRect.bottom = std::stoi(std::string{currentLayerStackRect.begin() + bottomPos + 2, currentLayerStackRect.begin() + endPos});
+                    const std::size_t start = i;
+                    // 负号后面必须紧跟数字，否则视作分隔符跳过
+                    if (currentLayerStackRect[i] == '-') {
+                        if (i + 1 >= size || currentLayerStackRect[i + 1] < '0' ||
+                            currentLayerStackRect[i + 1] > '9') {
+                            ++i;
+                            continue;
+                        }
+                        ++i;
+                    }
+                    while (i < size && currentLayerStackRect[i] >= '0' &&
+                           currentLayerStackRect[i] <= '9') {
+                        ++i;
+                    }
+                    rectValues[count++] = parseInt(currentLayerStackRect.substr(start, i - start));
+                }
+
+                result.currentLayerStackRect.left = rectValues[0];
+                result.currentLayerStackRect.top = rectValues[1];
+                result.currentLayerStackRect.right = rectValues[2];
+                result.currentLayerStackRect.bottom = rectValues[3];
 
                 return result;
             }
