@@ -191,14 +191,28 @@ namespace android {
 
         struct SurfaceComposerClient;
 
+        // 修复（P0 启动崩溃，根因）：
+        //   Android 的 sp<T> 只有一个 T* 成员（8 字节），且带自定义析构，属于
+        //   non-trivial 类型。根据 AAPCS64，non-trivial 返回值通过隐藏指针 x8
+        //   (sret) 返回；而 trivial 的 POD 则是用 x0/x1 寄存器返回。
+        //   原实现把 StrongPointer 定义成 trivial POD（union + 无构造/析构），
+        //   导致所有返回 sp<T> 的 dlsym 函数（getSurface / createSurface /
+        //   getInternalDisplayToken / getPhysicalDisplayToken / mirrorSurface ...）
+        //   在调用方按 x0/x1 取返回值，拿到的是垃圾指针。
+        //   典型表现：getSurface() 得到 0x78，+8 后 window=0x80，
+        //   传给 ANativeWindow_release → SIGSEGV, fault addr 0xb0（0x80+0x30）。
+        //   修法：改成 8 字节单指针 + 用户自定义析构（non-trivial），使编译器
+        //   生成 sret 调用约定，与真实 sp<T> ABI 完全一致。
         template <typename any_t>
         struct StrongPointer
         {
-            union
-            {
-                any_t *pointer;
-                char padding[sizeof(std::max_align_t)];
-            };
+            any_t *pointer;
+
+            StrongPointer() : pointer(nullptr) {}
+            StrongPointer(any_t *p) : pointer(p) {}
+            StrongPointer(const StrongPointer &other) : pointer(other.pointer) {}
+            StrongPointer &operator=(const StrongPointer &other) { pointer = other.pointer; return *this; }
+            ~StrongPointer() {}   // non-trivial：强制 sret (x8) 返回约定
 
             inline any_t *operator->() const { return pointer; }
             inline any_t *get() const { return pointer; }
@@ -266,9 +280,22 @@ namespace android {
             {
                 std::string systemVersionString(128, 0);
 
-                systemVersionString.resize(__system_property_get("ro.build.version.release", systemVersionString.data()));
-                if (!systemVersionString.empty())
-                    systemVersion = std::stoi(systemVersionString);
+                int prop_len = __system_property_get("ro.build.version.release", systemVersionString.data());
+                if (prop_len > 0) {
+                    systemVersionString.resize((std::size_t) prop_len);
+                    // 修复（P0 启动崩溃）：部分 ROM 的版本号形如 "14.0"、"13-arm64"，
+                    //   std::stoi 遇到无法解析的前缀会抛 invalid_argument；
+                    //   该异常在静态初始化路径逃逸会直接 terminate。
+                    //   这里捕获异常并退化为只取开头的连续数字，失败则保留默认 13。
+                    try {
+                        std::size_t consumed = 0;
+                        int parsed = std::stoi(systemVersionString, &consumed);
+                        if (consumed > 0)
+                            systemVersion = (std::size_t) parsed;
+                    } catch (...) {
+                        SURFACE_LOG_ERROR("Failed to parse system version, use default %zu", systemVersion);
+                    }
+                }
 
                 if (5 > systemVersion)
                 {
@@ -754,30 +781,59 @@ namespace android {
             }
 
             bool GetDisplayInfo(ui::DisplayState *displayInfo) {
+                // 修复（P0 段错误）：这些函数指针全部由 dlsym 运行时解析，
+                //   若当前系统版本/ROM 上符号缺失则为 nullptr，直接调用必崩溃。
+                //   启动阶段 screen_config() 会第一时间调用本函数，是"一启动就崩"的高发点。
+                //   统一做判空：缺符号时打日志并优雅返回 false，绝不调用空指针。
+                const auto &f = Functionals::GetInstance();
+                if (nullptr == displayInfo)
+                    return false;
+
                 StrongPointer<void> defaultDisplay;
 
-                if (9 >= Functionals::GetInstance().systemVersion) { // Android 9 and below
-                    defaultDisplay = Functionals::GetInstance().SurfaceComposerClient__GetBuiltInDisplay(ui::DisplayType::DisplayIdMain);
+                if (9 >= f.systemVersion) { // Android 9 and below
+                    if (nullptr == f.SurfaceComposerClient__GetBuiltInDisplay) {
+                        SURFACE_LOG_ERROR("Missing symbol: GetBuiltInDisplay");
+                        return false;
+                    }
+                    defaultDisplay = f.SurfaceComposerClient__GetBuiltInDisplay(ui::DisplayType::DisplayIdMain);
                 } else {
-                    if (14 > Functionals::GetInstance().systemVersion) { // Android 10-13
-                        defaultDisplay = Functionals::GetInstance().SurfaceComposerClient__GetInternalDisplayToken();
+                    if (14 > f.systemVersion) { // Android 10-13
+                        if (nullptr == f.SurfaceComposerClient__GetInternalDisplayToken) {
+                            SURFACE_LOG_ERROR("Missing symbol: GetInternalDisplayToken");
+                            return false;
+                        }
+                        defaultDisplay = f.SurfaceComposerClient__GetInternalDisplayToken();
                     } else { // Android 14 and above
-                        auto displayIds = Functionals::GetInstance().SurfaceComposerClient__GetPhysicalDisplayIds();
+                        if (nullptr == f.SurfaceComposerClient__GetPhysicalDisplayIds ||
+                            nullptr == f.SurfaceComposerClient__GetPhysicalDisplayToken) {
+                            SURFACE_LOG_ERROR("Missing symbol: GetPhysicalDisplayIds/GetPhysicalDisplayToken");
+                            return false;
+                        }
+                        auto displayIds = f.SurfaceComposerClient__GetPhysicalDisplayIds();
                         if (displayIds.empty())
                             return false;
 
-                        defaultDisplay = Functionals::GetInstance().SurfaceComposerClient__GetPhysicalDisplayToken(displayIds[0]);
+                        defaultDisplay = f.SurfaceComposerClient__GetPhysicalDisplayToken(displayIds[0]);
                     }
                 }
 
                 if (nullptr == defaultDisplay.get())
                     return false;
 
-                if (11 <= Functionals::GetInstance().systemVersion) { // Android 11 and above
-                    return 0 == Functionals::GetInstance().SurfaceComposerClient__GetDisplayState(defaultDisplay, displayInfo);
+                if (11 <= f.systemVersion) { // Android 11 and above
+                    if (nullptr == f.SurfaceComposerClient__GetDisplayState) {
+                        SURFACE_LOG_ERROR("Missing symbol: GetDisplayState");
+                        return false;
+                    }
+                    return 0 == f.SurfaceComposerClient__GetDisplayState(defaultDisplay, displayInfo);
                 } else { // Android 10 and below
+                    if (nullptr == f.SurfaceComposerClient__GetDisplayInfo) {
+                        SURFACE_LOG_ERROR("Missing symbol: GetDisplayInfo");
+                        return false;
+                    }
                     ui::DisplayInfo realDisplayInfo{};
-                    if (0 != Functionals::GetInstance().SurfaceComposerClient__GetDisplayInfo(defaultDisplay, &realDisplayInfo))
+                    if (0 != f.SurfaceComposerClient__GetDisplayInfo(defaultDisplay, &realDisplayInfo))
                         return false;
 
                     displayInfo->layerStackSpaceRect.width = realDisplayInfo.w;
