@@ -548,6 +548,11 @@ namespace android {
 
                 auto result = Functionals::GetInstance().SurfaceControl__GetSurface(data);
 
+                // 诊断日志：确认本修复是否进入二进制 + 打印 sp<T> 解析出的真实指针。
+                // 若 result.pointer 是小垃圾值（如 0x78）=> ABI 修复未生效/未重编；
+                // 若是正常地址（0x7xxx...）=> 修复生效。
+                SURFACE_LOG_ERROR("ABI_CHECK GetSurface: sp.ptr=%p, thiz=%p", result.pointer, data);
+
                 return reinterpret_cast<Surface *>(reinterpret_cast<size_t>(result.pointer) + sizeof(std::max_align_t) / 2);
             }
 
